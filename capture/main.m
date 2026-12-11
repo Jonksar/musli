@@ -1,0 +1,618 @@
+// granola-et-capture: records microphone + system audio while Granola is recording.
+// Build: see ../install.sh. Objective-C because the installed Swift toolchain rejects the SDK.
+#import <AVFoundation/AVFoundation.h>
+#import <CoreAudio/AudioHardwareTapping.h>
+#import <CoreAudio/CATapDescription.h>
+#import <CoreAudio/CoreAudio.h>
+#import <Foundation/Foundation.h>
+
+static NSString *const kGranolaBundlePrefix = @"com.granola.app";
+static const double kRate = 16000;
+
+static void Log(NSString *fmt, ...) NS_FORMAT_FUNCTION(1, 2);
+static void Log(NSString *fmt, ...) {
+    va_list args;
+    va_start(args, fmt);
+    NSString *msg = [[NSString alloc] initWithFormat:fmt arguments:args];
+    va_end(args);
+    NSISO8601DateFormatter *f = [NSISO8601DateFormatter new];
+    printf("[%s] %s\n", [f stringFromDate:[NSDate date]].UTF8String, msg.UTF8String);
+    fflush(stdout);
+}
+
+#pragma mark - CoreAudio helpers
+
+static AudioObjectPropertyAddress Addr(AudioObjectPropertySelector sel) {
+    return (AudioObjectPropertyAddress){sel, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
+}
+
+static BOOL ReadUInt32(AudioObjectID obj, AudioObjectPropertySelector sel, UInt32 *out) {
+    AudioObjectPropertyAddress a = Addr(sel);
+    UInt32 size = sizeof(UInt32);
+    return AudioObjectGetPropertyData(obj, &a, 0, NULL, &size, out) == noErr;
+}
+
+static NSString *ReadString(AudioObjectID obj, AudioObjectPropertySelector sel) {
+    AudioObjectPropertyAddress a = Addr(sel);
+    CFStringRef s = NULL;
+    UInt32 size = sizeof(CFStringRef);
+    if (AudioObjectGetPropertyData(obj, &a, 0, NULL, &size, &s) != noErr || !s) return nil;
+    return (__bridge_transfer NSString *)s;
+}
+
+@interface AudioProc : NSObject
+@property pid_t pid;
+@property NSString *bundleID;
+@property BOOL input, output;
+@end
+@implementation AudioProc
+@end
+
+static NSArray<AudioProc *> *ListAudioProcesses(void) {
+    AudioObjectPropertyAddress a = Addr(kAudioHardwarePropertyProcessObjectList);
+    UInt32 size = 0;
+    if (AudioObjectGetPropertyDataSize(kAudioObjectSystemObject, &a, 0, NULL, &size) != noErr || size == 0) return @[];
+    UInt32 n = size / sizeof(AudioObjectID);
+    AudioObjectID *ids = calloc(n, sizeof(AudioObjectID));
+    NSMutableArray *out = [NSMutableArray array];
+    if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &a, 0, NULL, &size, ids) == noErr) {
+        for (UInt32 i = 0; i < size / sizeof(AudioObjectID); i++) {
+            UInt32 pid = 0, in = 0, outp = 0;
+            if (!ReadUInt32(ids[i], kAudioProcessPropertyPID, &pid)) continue;
+            ReadUInt32(ids[i], kAudioProcessPropertyIsRunningInput, &in);
+            ReadUInt32(ids[i], kAudioProcessPropertyIsRunningOutput, &outp);
+            AudioProc *p = [AudioProc new];
+            p.pid = (pid_t)pid;
+            p.bundleID = ReadString(ids[i], kAudioProcessPropertyBundleID) ?: @"";
+            p.input = in == 1;
+            p.output = outp == 1;
+            [out addObject:p];
+        }
+    }
+    free(ids);
+    return out;
+}
+
+// Granola opens the microphone only while it transcribes, so its input state is its recording state.
+static BOOL GranolaIsRecording(NSArray<AudioProc *> *procs) {
+    pid_t me = getpid();
+    for (AudioProc *p in procs)
+        if (p.pid != me && p.input && [p.bundleID hasPrefix:kGranolaBundlePrefix]) return YES;
+    return NO;
+}
+
+static BOOL GranolaIsRunning(void) {
+    NSTask *t = [NSTask new];
+    t.executableURL = [NSURL fileURLWithPath:@"/usr/bin/pgrep"];
+    t.arguments = @[ @"-x", @"Granola" ];
+    t.standardOutput = [NSFileHandle fileHandleWithNullDevice];
+    t.standardError = [NSFileHandle fileHandleWithNullDevice];
+    if (![t launchAndReturnError:nil]) return NO;
+    [t waitUntilExit];
+    return t.terminationStatus == 0;
+}
+
+static AudioObjectID ProcessObjectForPID(pid_t pid) {
+    AudioObjectPropertyAddress a = Addr(kAudioHardwarePropertyTranslatePIDToProcessObject);
+    AudioObjectID obj = kAudioObjectUnknown;
+    UInt32 size = sizeof(obj);
+    AudioObjectGetPropertyData(kAudioObjectSystemObject, &a, sizeof(pid), &pid, &size, &obj);
+    return obj;
+}
+
+static NSString *DefaultOutputUID(void) {
+    UInt32 dev = 0;
+    if (!ReadUInt32(kAudioObjectSystemObject, kAudioHardwarePropertyDefaultSystemOutputDevice, &dev)) return nil;
+    return ReadString(dev, kAudioDevicePropertyDeviceUID);
+}
+
+#pragma mark - WavWriter
+
+// 16 kHz mono 16-bit WAV kept aligned to wall-clock time since `origin`: gaps longer than
+// half a second (pauses, device switches, dropouts) are filled with silence.
+@interface WavWriter : NSObject
+- (instancetype)initWithURL:(NSURL *)url origin:(NSDate *)origin error:(NSError **)error;
+- (void)append:(AVAudioPCMBuffer *)buffer;
+- (void)close;
+@end
+
+@implementation WavWriter {
+    dispatch_queue_t _queue;
+    AVAudioFile *_file;
+    AVAudioFormat *_target;
+    NSDate *_origin;
+    AVAudioFramePosition _written;
+    AVAudioConverter *_converter;
+    AVAudioFormat *_converterSource;
+    BOOL _closed;
+}
+
+- (instancetype)initWithURL:(NSURL *)url origin:(NSDate *)origin error:(NSError **)error {
+    if (!(self = [super init])) return nil;
+    _queue = dispatch_queue_create("wav", DISPATCH_QUEUE_SERIAL);
+    _origin = origin;
+    _target = [[AVAudioFormat alloc] initWithCommonFormat:AVAudioPCMFormatFloat32 sampleRate:kRate channels:1 interleaved:NO];
+    NSDictionary *settings = @{
+        AVFormatIDKey : @(kAudioFormatLinearPCM),
+        AVSampleRateKey : @(kRate),
+        AVNumberOfChannelsKey : @1,
+        AVLinearPCMBitDepthKey : @16,
+        AVLinearPCMIsFloatKey : @NO,
+        AVLinearPCMIsBigEndianKey : @NO,
+    };
+    _file = [[AVAudioFile alloc] initForWriting:url settings:settings commonFormat:AVAudioPCMFormatFloat32 interleaved:NO error:error];
+    return _file ? self : nil;
+}
+
+static AVAudioPCMBuffer *CopyBuffer(AVAudioPCMBuffer *b) {
+    AVAudioPCMBuffer *out = [[AVAudioPCMBuffer alloc] initWithPCMFormat:b.format frameCapacity:b.frameLength];
+    if (!out) return nil;
+    out.frameLength = b.frameLength;
+    const AudioBufferList *src = b.audioBufferList;
+    AudioBufferList *dst = out.mutableAudioBufferList;
+    for (UInt32 i = 0; i < src->mNumberBuffers && i < dst->mNumberBuffers; i++) {
+        if (src->mBuffers[i].mData && dst->mBuffers[i].mData)
+            memcpy(dst->mBuffers[i].mData, src->mBuffers[i].mData, MIN(src->mBuffers[i].mDataByteSize, dst->mBuffers[i].mDataByteSize));
+    }
+    return out;
+}
+
+// Safe to call from a realtime callback: copies, then writes on a serial queue.
+- (void)append:(AVAudioPCMBuffer *)buffer {
+    AVAudioPCMBuffer *copy = CopyBuffer(buffer);
+    NSDate *now = [NSDate date];
+    if (!copy) return;
+    dispatch_async(_queue, ^{ [self write:copy endingAt:now]; });
+}
+
+- (void)close {
+    dispatch_sync(_queue, ^{
+        [self padUntilSeconds:[[NSDate date] timeIntervalSinceDate:self->_origin]];
+        self->_closed = YES;
+        self->_file = nil;  // releasing the file finalizes the WAV header
+    });
+}
+
+- (void)write:(AVAudioPCMBuffer *)buffer endingAt:(NSDate *)time {
+    if (_closed) return;
+    AVAudioPCMBuffer *mono = [self convert:buffer];
+    if (!mono || mono.frameLength == 0) return;
+    [self padUntilSeconds:[time timeIntervalSinceDate:_origin] - mono.frameLength / kRate];
+    NSError *err = nil;
+    if ([_file writeFromBuffer:mono error:&err]) _written += mono.frameLength;
+    else Log(@"wav write failed: %@", err);
+}
+
+- (void)padUntilSeconds:(double)seconds {
+    AVAudioFramePosition missing = (AVAudioFramePosition)(seconds * kRate) - _written;
+    if (missing / kRate <= 0.5 || !_file) return;
+    AVAudioPCMBuffer *zeros = [[AVAudioPCMBuffer alloc] initWithPCMFormat:_target frameCapacity:16000];
+    while (missing > 0) {
+        AVAudioFrameCount n = (AVAudioFrameCount)MIN(16000, missing);
+        zeros.frameLength = n;
+        memset(zeros.floatChannelData[0], 0, n * sizeof(float));
+        if (![_file writeFromBuffer:zeros error:nil]) return;
+        _written += n;
+        missing -= n;
+    }
+}
+
+- (AVAudioPCMBuffer *)convert:(AVAudioPCMBuffer *)input {
+    if (![_converterSource isEqual:input.format]) {
+        _converter = [[AVAudioConverter alloc] initFromFormat:input.format toFormat:_target];
+        _converter.downmix = YES;
+        _converterSource = input.format;
+    }
+    if (!_converter) return nil;
+    AVAudioFrameCount cap = (AVAudioFrameCount)(input.frameLength * kRate / input.format.sampleRate) + 64;
+    AVAudioPCMBuffer *out = [[AVAudioPCMBuffer alloc] initWithPCMFormat:_target frameCapacity:cap];
+    __block BOOL consumed = NO;
+    NSError *err = nil;
+    [_converter convertToBuffer:out error:&err withInputFromBlock:^AVAudioBuffer *(AVAudioPacketCount n, AVAudioConverterInputStatus *status) {
+        if (consumed) { *status = AVAudioConverterInputStatus_NoDataNow; return nil; }
+        consumed = YES;
+        *status = AVAudioConverterInputStatus_HaveData;
+        return input;
+    }];
+    if (err) { Log(@"convert failed: %@", err); return nil; }
+    return out;
+}
+@end
+
+#pragma mark - Capture sources
+
+@protocol CaptureSource <NSObject>
+- (BOOL)start:(NSError **)error;
+- (void)stop;
+@end
+
+static NSError *CAError(NSString *what, OSStatus status) {
+    return [NSError errorWithDomain:@"granola-et" code:status userInfo:@{NSLocalizedDescriptionKey : [NSString stringWithFormat:@"%@ failed (OSStatus %d)", what, (int)status]}];
+}
+
+@interface MicCapture : NSObject <CaptureSource>
+- (instancetype)initWithWriter:(WavWriter *)writer;
+@end
+
+@implementation MicCapture {
+    WavWriter *_writer;
+    AVAudioEngine *_engine;
+    id _observer;
+}
+- (instancetype)initWithWriter:(WavWriter *)writer { if ((self = [super init])) _writer = writer; return self; }
+
+- (BOOL)start:(NSError **)error {
+    AVAudioEngine *engine = [AVAudioEngine new];
+    AVAudioInputNode *input = engine.inputNode;
+    AVAudioFormat *format = [input outputFormatForBus:0];
+    if (format.sampleRate <= 0 || format.channelCount == 0) {
+        if (error) *error = CAError(@"microphone has no input format", -1);
+        return NO;
+    }
+    WavWriter *writer = _writer;
+    [input installTapOnBus:0 bufferSize:4096 format:format block:^(AVAudioPCMBuffer *buffer, AVAudioTime *when) {
+        [writer append:buffer];
+    }];
+    [engine prepare];
+    if (![engine startAndReturnError:error]) return NO;
+    _engine = engine;
+    __weak MicCapture *weakSelf = self;
+    // Input device switches (headset, AirPods) stop the engine; restart on the new device.
+    _observer = [[NSNotificationCenter defaultCenter] addObserverForName:AVAudioEngineConfigurationChangeNotification object:engine queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *n) {
+        Log(@"microphone configuration changed; restarting microphone capture");
+        [weakSelf stop];
+        NSError *e = nil;
+        if (![weakSelf start:&e]) Log(@"microphone restart failed: %@", e);
+    }];
+    return YES;
+}
+
+- (void)stop {
+    if (_observer) [[NSNotificationCenter defaultCenter] removeObserver:_observer];
+    _observer = nil;
+    [_engine.inputNode removeTapOnBus:0];
+    [_engine stop];
+    _engine = nil;
+}
+@end
+
+@interface SystemAudioCapture : NSObject <CaptureSource>
+- (instancetype)initWithWriter:(WavWriter *)writer;
+@end
+
+@implementation SystemAudioCapture {
+    WavWriter *_writer;
+    AudioObjectID _tap, _aggregate;
+    AudioDeviceIOProcID _proc;
+    dispatch_queue_t _ioQueue;
+    AudioObjectPropertyListenerBlock _listener;
+}
+
+- (instancetype)initWithWriter:(WavWriter *)writer {
+    if ((self = [super init])) {
+        _writer = writer;
+        _ioQueue = dispatch_queue_create("system-audio-io", DISPATCH_QUEUE_SERIAL);
+    }
+    return self;
+}
+
+- (BOOL)start:(NSError **)error {
+    AudioObjectID me = ProcessObjectForPID(getpid());
+    NSArray *exclude = me == kAudioObjectUnknown ? @[] : @[ @(me) ];
+    CATapDescription *desc = [[CATapDescription alloc] initStereoGlobalTapButExcludeProcesses:exclude];
+    desc.UUID = [NSUUID UUID];
+    desc.muteBehavior = CATapUnmuted;
+    desc.privateTap = YES;
+    desc.name = @"granola-et system audio";
+
+    OSStatus st = AudioHardwareCreateProcessTap(desc, &_tap);
+    if (st != noErr) { if (error) *error = CAError(@"create process tap", st); return NO; }
+
+    NSString *outputUID = DefaultOutputUID();
+    if (!outputUID) { if (error) *error = CAError(@"find output device", -1); [self stop]; return NO; }
+    NSDictionary *agg = @{
+        @kAudioAggregateDeviceNameKey : @"granola-et-tap",
+        @kAudioAggregateDeviceUIDKey : [NSUUID UUID].UUIDString,
+        @kAudioAggregateDeviceMainSubDeviceKey : outputUID,
+        @kAudioAggregateDeviceIsPrivateKey : @YES,
+        @kAudioAggregateDeviceIsStackedKey : @NO,
+        @kAudioAggregateDeviceTapAutoStartKey : @YES,
+        @kAudioAggregateDeviceSubDeviceListKey : @[ @{@kAudioSubDeviceUIDKey : outputUID} ],
+        @kAudioAggregateDeviceTapListKey : @[ @{@kAudioSubTapDriftCompensationKey : @YES, @kAudioSubTapUIDKey : desc.UUID.UUIDString} ],
+    };
+    st = AudioHardwareCreateAggregateDevice((__bridge CFDictionaryRef)agg, &_aggregate);
+    if (st != noErr) { if (error) *error = CAError(@"create aggregate device", st); [self stop]; return NO; }
+
+    AudioObjectPropertyAddress a = Addr(kAudioTapPropertyFormat);
+    AudioStreamBasicDescription asbd = {0};
+    UInt32 size = sizeof(asbd);
+    st = AudioObjectGetPropertyData(_tap, &a, 0, NULL, &size, &asbd);
+    if (st != noErr) { if (error) *error = CAError(@"read tap format", st); [self stop]; return NO; }
+    AVAudioFormat *format = [[AVAudioFormat alloc] initWithStreamDescription:&asbd];
+
+    WavWriter *writer = _writer;
+    st = AudioDeviceCreateIOProcIDWithBlock(&_proc, _aggregate, _ioQueue, ^(const AudioTimeStamp *now, const AudioBufferList *input, const AudioTimeStamp *inTime, AudioBufferList *output, const AudioTimeStamp *outTime) {
+        AVAudioPCMBuffer *buf = [[AVAudioPCMBuffer alloc] initWithPCMFormat:format bufferListNoCopy:input deallocator:nil];
+        if (buf) [writer append:buf];
+    });
+    if (st != noErr) { if (error) *error = CAError(@"create IO proc", st); [self stop]; return NO; }
+    st = AudioDeviceStart(_aggregate, _proc);
+    if (st != noErr) { if (error) *error = CAError(@"start aggregate device", st); [self stop]; return NO; }
+    [self watchDefaultOutput];
+    return YES;
+}
+
+- (void)stop {
+    [self unwatchDefaultOutput];
+    if (_aggregate != kAudioObjectUnknown) {
+        if (_proc) { AudioDeviceStop(_aggregate, _proc); AudioDeviceDestroyIOProcID(_aggregate, _proc); }
+        AudioHardwareDestroyAggregateDevice(_aggregate);
+    }
+    if (_tap != kAudioObjectUnknown) AudioHardwareDestroyProcessTap(_tap);
+    _proc = NULL;
+    _aggregate = _tap = kAudioObjectUnknown;
+}
+
+// The aggregate device is clocked by the output device; rebuild when the user switches output.
+- (void)watchDefaultOutput {
+    AudioObjectPropertyAddress a = Addr(kAudioHardwarePropertyDefaultSystemOutputDevice);
+    __weak SystemAudioCapture *weakSelf = self;
+    _listener = ^(UInt32 n, const AudioObjectPropertyAddress *addrs) {
+        Log(@"output device changed; restarting system audio capture");
+        [weakSelf stop];
+        NSError *e = nil;
+        if (![weakSelf start:&e]) Log(@"system audio restart failed: %@", e);
+    };
+    AudioObjectAddPropertyListenerBlock(kAudioObjectSystemObject, &a, dispatch_get_main_queue(), _listener);
+}
+
+- (void)unwatchDefaultOutput {
+    if (!_listener) return;
+    AudioObjectPropertyAddress a = Addr(kAudioHardwarePropertyDefaultSystemOutputDevice);
+    AudioObjectRemovePropertyListenerBlock(kAudioObjectSystemObject, &a, dispatch_get_main_queue(), _listener);
+    _listener = nil;
+}
+@end
+
+#pragma mark - Session
+
+// Audio goes to <queue>/<id>.recording/ until finalized; the rename to <queue>/<id>/ marks the job ready.
+@interface Session : NSObject
+@property(readonly) NSString *sessionID;
+@property(readonly) NSDate *started;
+@property(readonly) BOOL capturing;
+@property(readonly) NSURL *dirURL;
+- (instancetype)initWithQueue:(NSURL *)queue error:(NSError **)error;
+- (void)resume;
+- (void)pause;
+- (NSURL *)finalizeWithReason:(NSString *)reason;
+@end
+
+@implementation Session {
+    NSURL *_queue, *_dir;
+    WavWriter *_mic, *_system;
+    NSMutableArray<id<CaptureSource>> *_sources;
+    NSDate *_captureStart;
+    double _captured;
+}
+
+- (instancetype)initWithQueue:(NSURL *)queue error:(NSError **)error {
+    if (!(self = [super init])) return nil;
+    _started = [NSDate date];
+    NSDateFormatter *f = [NSDateFormatter new];
+    f.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
+    f.dateFormat = @"yyyyMMdd-HHmmss";
+    _sessionID = [f stringFromDate:_started];
+    _queue = queue;
+    _dir = [queue URLByAppendingPathComponent:[_sessionID stringByAppendingString:@".recording"] isDirectory:YES];
+    if (![[NSFileManager defaultManager] createDirectoryAtURL:_dir withIntermediateDirectories:YES attributes:@{NSFilePosixPermissions : @0700} error:error]) return nil;
+    _mic = [[WavWriter alloc] initWithURL:[_dir URLByAppendingPathComponent:@"mic.wav"] origin:_started error:error];
+    _system = [[WavWriter alloc] initWithURL:[_dir URLByAppendingPathComponent:@"system.wav"] origin:_started error:error];
+    _sources = [NSMutableArray array];
+    return (_mic && _system) ? self : nil;
+}
+
+- (NSURL *)dirURL { return _dir; }
+
+- (void)resume {
+    if (_capturing) return;
+    NSArray *candidates = @[ @[ @"microphone", [[MicCapture alloc] initWithWriter:_mic] ],
+                             @[ @"system audio", [[SystemAudioCapture alloc] initWithWriter:_system] ] ];
+    for (NSArray *c in candidates) {
+        NSError *e = nil;
+        if ([c[1] start:&e]) [_sources addObject:c[1]];
+        else Log(@"%@ capture failed to start: %@", c[0], e.localizedDescription);
+    }
+    _capturing = _sources.count > 0;
+    _captureStart = [NSDate date];
+    Log(@"session %@: capturing from %lu source(s)", _sessionID, (unsigned long)_sources.count);
+}
+
+- (void)pause {
+    if (!_capturing) return;
+    for (id<CaptureSource> s in _sources) [s stop];
+    [_sources removeAllObjects];
+    _capturing = NO;
+    _captured += [[NSDate date] timeIntervalSinceDate:_captureStart];
+    Log(@"session %@: paused", _sessionID);
+}
+
+- (NSURL *)finalizeWithReason:(NSString *)reason {
+    [self pause];
+    [_mic close];
+    [_system close];
+    NSISO8601DateFormatter *iso = [NSISO8601DateFormatter new];
+    NSDictionary *meta = @{
+        @"id" : _sessionID,
+        @"started_at" : [iso stringFromDate:_started],
+        @"ended_at" : [iso stringFromDate:[NSDate date]],
+        @"captured_seconds" : @((NSInteger)_captured),
+        @"finalized_reason" : reason,
+    };
+    NSData *data = [NSJSONSerialization dataWithJSONObject:meta options:NSJSONWritingPrettyPrinted | NSJSONWritingSortedKeys error:nil];
+    [data writeToURL:[_dir URLByAppendingPathComponent:@"meta.json"] atomically:YES];
+    NSURL *ready = [_queue URLByAppendingPathComponent:_sessionID isDirectory:YES];
+    NSError *err = nil;
+    if (![[NSFileManager defaultManager] moveItemAtURL:_dir toURL:ready error:&err]) {
+        Log(@"session %@: finalize failed: %@", _sessionID, err);
+        return nil;
+    }
+    Log(@"session %@: finalized (%@), captured %lds", _sessionID, reason, (long)_captured);
+    return ready;
+}
+@end
+
+// A crash leaves <id>.recording behind; mark it ready so the processor can repair and use it.
+static void RecoverInterrupted(NSURL *queue) {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    for (NSURL *dir in [fm contentsOfDirectoryAtURL:queue includingPropertiesForKeys:nil options:0 error:nil]) {
+        if (![dir.pathExtension isEqualToString:@"recording"]) continue;
+        NSString *sid = dir.URLByDeletingPathExtension.lastPathComponent;
+        NSURL *meta = [dir URLByAppendingPathComponent:@"meta.json"];
+        if (![fm fileExistsAtPath:meta.path])
+            [[NSJSONSerialization dataWithJSONObject:@{@"id" : sid, @"finalized_reason" : @"recovered-after-crash"} options:0 error:nil] writeToURL:meta atomically:YES];
+        NSError *e = nil;
+        if ([fm moveItemAtURL:dir toURL:[queue URLByAppendingPathComponent:sid isDirectory:YES] error:&e]) Log(@"recovered interrupted session %@", sid);
+        else Log(@"could not recover %@: %@", sid, e);
+    }
+}
+
+#pragma mark - Watcher
+
+// Runs `cmd verb path` detached; the processor outlives a watcher restart (AbandonProcessGroup).
+static void Launch(NSString *cmd, NSString *verb, NSString *path) {
+    NSTask *t = [NSTask new];
+    t.executableURL = [NSURL fileURLWithPath:cmd];
+    t.arguments = @[ verb, path ];
+    NSError *e = nil;
+    if ([t launchAndReturnError:&e]) Log(@"started processor: %@ %@", verb, path.lastPathComponent);
+    else Log(@"could not start processor (%@): %@", verb, e);
+}
+
+// Polls once a second: idle -> recording after 2 polls with Granola holding the microphone;
+// recording -> paused (capture stops at once) after 3 polls without; paused -> recording on resume;
+// paused -> finalized after the grace period or when Granola quits.
+@interface Watcher : NSObject
+@property NSURL *queue;
+@property NSString *onFinish, *onStart;
+@property double pauseGrace, maxSession;
+- (void)run;
+- (void)finish:(NSString *)reason;
+@end
+
+@implementation Watcher {
+    Session *_session;
+    int _on, _off;
+    NSDate *_pausedAt;
+    NSMutableArray *_signals;
+}
+
+- (void)run {
+    [[NSFileManager defaultManager] createDirectoryAtURL:_queue withIntermediateDirectories:YES attributes:@{NSFilePosixPermissions : @0700} error:nil];
+    RecoverInterrupted(_queue);
+    Log(@"watching for Granola recordings; queue %@", _queue.path);
+    _signals = [NSMutableArray array];
+    for (int sig = 0; sig < 2; sig++) {
+        int s = sig == 0 ? SIGTERM : SIGINT;
+        signal(s, SIG_IGN);
+        dispatch_source_t src = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, s, 0, dispatch_get_main_queue());
+        dispatch_source_set_event_handler(src, ^{ [self finish:@"watcher-stopped"]; exit(0); });
+        dispatch_resume(src);
+        [_signals addObject:src];
+    }
+    [NSTimer scheduledTimerWithTimeInterval:1 repeats:YES block:^(NSTimer *t) { [self tick]; }];
+    [[NSRunLoop mainRunLoop] run];
+}
+
+- (void)tick {
+    BOOL recording = GranolaIsRecording(ListAudioProcesses());
+    _on = recording ? _on + 1 : 0;
+    _off = recording ? 0 : _off + 1;
+    if (_session) {
+        if (_session.capturing) {
+            if (_off >= 3) { [_session pause]; _pausedAt = [NSDate date]; }
+            else if ([[NSDate date] timeIntervalSinceDate:_session.started] > _maxSession) [self finish:@"max-length"];
+        } else if (_on >= 2) {
+            [_session resume];
+            _pausedAt = nil;
+        } else if (_pausedAt && [[NSDate date] timeIntervalSinceDate:_pausedAt] > _pauseGrace) {
+            [self finish:@"granola-stopped"];
+        } else if (!GranolaIsRunning()) {
+            [self finish:@"granola-quit"];
+        }
+    } else if (_on >= 2) {
+        NSError *e = nil;
+        _session = [[Session alloc] initWithQueue:_queue error:&e];
+        if (!_session) { Log(@"could not open session: %@", e); return; }
+        Log(@"Granola started recording; session %@", _session.sessionID);
+        [_session resume];
+        if (_onStart) Launch(_onStart, @"live", _session.dirURL.path);
+    }
+}
+
+- (void)finish:(NSString *)reason {
+    Session *s = _session;
+    if (!s) return;
+    _session = nil;
+    _pausedAt = nil;
+    NSURL *ready = [s finalizeWithReason:reason];
+    if (ready && _onFinish) Launch(_onFinish, @"process", ready.path);
+}
+@end
+
+#pragma mark - main
+
+int main(int argc, const char *argv[]) {
+    @autoreleasepool {
+        NSArray<NSString *> *args = [NSProcessInfo processInfo].arguments;
+        if (args.count < 2) {
+            fprintf(stderr, "usage: granola-et-capture probe | watch [--queue DIR] [--on-finish CMD] [--on-start CMD] [--pause-grace S] | record [--seconds N] [--queue DIR]\n");
+            return 2;
+        }
+        NSURL *queue = [[NSFileManager defaultManager].homeDirectoryForCurrentUser URLByAppendingPathComponent:@"Library/Application Support/granola-et/queue" isDirectory:YES];
+        NSString *onFinish = nil, *onStart = nil;
+        double grace = 120, seconds = 10;
+        for (NSUInteger i = 2; i + 1 < args.count; i += 2) {
+            NSString *k = args[i], *v = args[i + 1];
+            if ([k isEqualToString:@"--queue"]) queue = [NSURL fileURLWithPath:v isDirectory:YES];
+            else if ([k isEqualToString:@"--on-finish"]) onFinish = v;
+            else if ([k isEqualToString:@"--on-start"]) onStart = v;
+            else if ([k isEqualToString:@"--pause-grace"]) grace = v.doubleValue;
+            else if ([k isEqualToString:@"--seconds"]) seconds = v.doubleValue;
+            else { fprintf(stderr, "unknown option %s\n", k.UTF8String); return 2; }
+        }
+        NSString *cmd = args[1];
+        if ([cmd isEqualToString:@"probe"]) {
+            NSArray *procs = ListAudioProcesses();
+            for (AudioProc *p in procs)
+                if (p.bundleID.length) printf("%d\t%s\tinput=%d\toutput=%d\n", p.pid, p.bundleID.UTF8String, p.input, p.output);
+            printf("granola recording: %s\n", GranolaIsRecording(procs) ? "yes" : "no");
+            return 0;
+        }
+        if ([cmd isEqualToString:@"watch"]) {
+            Watcher *w = [Watcher new];
+            w.queue = queue;
+            w.onFinish = onFinish;
+            w.onStart = onStart;
+            w.pauseGrace = grace;
+            w.maxSession = 4 * 3600;
+            [w run];
+            return 0;
+        }
+        if ([cmd isEqualToString:@"record"]) {
+            [[NSFileManager defaultManager] createDirectoryAtURL:queue withIntermediateDirectories:YES attributes:nil error:nil];
+            NSError *e = nil;
+            Session *s = [[Session alloc] initWithQueue:queue error:&e];
+            if (!s) { fprintf(stderr, "%s\n", e.description.UTF8String); return 1; }
+            [s resume];
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(seconds * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                NSURL *ready = [s finalizeWithReason:@"manual-test"];
+                if (ready) printf("%s\n", ready.path.UTF8String);
+                exit(ready ? 0 : 1);
+            });
+            [[NSRunLoop mainRunLoop] run];
+        }
+        fprintf(stderr, "unknown command %s\n", cmd.UTF8String);
+        return 2;
+    }
+}

@@ -1,0 +1,184 @@
+"""Live mode: transcribe a recording while it is still being made and stream it into Granola.
+
+The capture app starts `granola-et live <queue>/<id>.recording` when Granola starts recording.
+Once about a minute of speech is in, the language is checked; if Estonian, the growing WAVs are
+transcribed in 15-60 s pieces cut at pauses, and each piece is sent as a part of one Granola note.
+When the capture app finalizes the session (writes meta.json and renames the folder), the rest is
+transcribed and the last part closes the note. If this process stops early, `granola-et process`
+finishes the job from the saved state.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import logging
+import os
+import shutil
+import tempfile
+import time
+from pathlib import Path
+
+from . import asr, audio, granola, jobs, transcript
+from .jobs import read_json, write_json
+from .transcript import Segment
+
+POLL = float(os.environ.get("GRANOLA_ET_LIVE_POLL", 10))
+MIN_CHUNK, MAX_CHUNK = 15.0, 60.0
+WAIT_FOR = 25.0  # seconds of new audio before cutting a live chunk
+LANGUAGE_PROBE = 300.0  # look at no more than the first 5 minutes to decide the language
+GIVE_UP_LANGUAGE = 600.0  # no decision after 10 minutes: leave it to the after-the-meeting pass
+STALL = 1800.0  # files stopped growing for 30 minutes without a finalize: the capture app died
+THREADS = 4  # leave room for Granola and the call app
+
+CHANNELS = {"mic": transcript.MIC, "system": transcript.SYSTEM}
+
+log = logging.getLogger("granola-et")
+
+
+def resolve(path: Path) -> Path | None:
+    if path.exists():
+        return path
+    final = path.with_name(jobs.job_id(path))
+    return final if final.exists() else None
+
+
+def available(job: Path) -> float:
+    """Seconds written on every channel that exists so far."""
+    lengths = [audio.available_seconds(job / f"{c}.wav") for c in CHANNELS if (job / f"{c}.wav").exists()]
+    return min(lengths, default=0.0)
+
+
+def run(path: Path) -> str:
+    path = path.resolve()
+    try:
+        with jobs.job_lock(path):
+            return _run(path)
+    except FileNotFoundError:
+        return "gone"
+
+
+def _run(path: Path) -> str:
+    state = read_json(path / "state.json")
+    if state.get("status", "listening") not in ("listening", "live"):
+        return state["status"]
+    state.setdefault("status", "listening")
+    state.setdefault("committed", 0.0)
+    state.setdefault("pending", [])
+    write_json(path / "state.json", state)
+    log.info("%s: live mode started", path.name)
+    last_growth, last_len = time.monotonic(), -1.0
+    while True:
+        job = resolve(path)
+        if job is None:
+            return "gone"
+        meta = read_json(job / "meta.json")
+        final = bool(meta)
+        length = available(job)
+        if length != last_len:
+            last_growth, last_len = time.monotonic(), length
+        elif time.monotonic() - last_growth > STALL:
+            log.warning("%s: recording stopped growing; leaving it for the after-the-meeting pass", job.name)
+            return state["status"]
+        try:
+            if state["status"] == "listening":
+                decided = _decide_language(job, state, length, final)
+                if decided == "pending":  # not Estonian or unsure: the after-the-meeting pass decides
+                    return decided
+            if state["status"] == "live" and final:
+                if meta.get("ended_at"):
+                    state["ended_at"] = jobs.local_iso(meta["ended_at"])
+                finish(job, state)
+                shutil.rmtree(job, ignore_errors=True)
+                log.info("%s: live transcript complete (%s), job removed", job.name, state["status"])
+                return state["status"]
+            if state["status"] == "live":
+                advance(job, state, final=False)
+            # still "listening": wait for more speech
+        except granola.NeedsLogin:
+            if not state.get("notified_login"):
+                jobs.notify("Estonian transcript is being written. Run `granola-et login` so it can reach Granola.")
+                state["notified_login"] = True
+                write_json(job / "state.json", state)
+        except Exception:
+            log.exception("%s: live step failed; retrying", job.name)
+        time.sleep(POLL)
+
+
+def _decide_language(job: Path, state: dict, length: float, final: bool) -> str:
+    probe = min(length, LANGUAGE_PROBE)
+    channels = {c: audio.read_range(job / f"{c}.wav", 0, probe) for c in CHANNELS if (job / f"{c}.wav").exists()}
+    if sum(audio.voiced_seconds(s) for s in channels.values()) < 60 and not final and length < GIVE_UP_LANGUAGE:
+        return "listening"  # not enough speech yet
+    verdict = asr.identify(channels)
+    log.info("%s: live language check after %.0fs: %s (%s)", job.name, length, verdict.language, verdict.reason)
+    if verdict.language == "et":
+        state.update(status="live", language="et", language_reason=verdict.reason)
+        write_json(job / "state.json", state)
+        jobs.notify("Estonian meeting detected: a live Estonian transcript is being added to Granola.")
+        return "live"
+    if verdict.language is None and not final and length < GIVE_UP_LANGUAGE:
+        return "listening"
+    # not Estonian, or unsure: the after-the-meeting pass looks at the whole recording instead
+    state["status"] = "pending"
+    write_json(job / "state.json", state)
+    return "pending"
+
+
+def advance(job: Path, state: dict, final: bool) -> None:
+    """Transcribe the next piece after state["committed"] and send what is ready."""
+    end = available(job)
+    start = state["committed"]
+    if final:
+        cut = end if end - start <= MAX_CHUNK * 5 else _cut(job, start, end, MAX_CHUNK * 5)
+    elif end - start >= WAIT_FOR:
+        cut = _cut(job, start, end - 0.5, MAX_CHUNK)
+    else:
+        cut = None
+    if cut is not None and cut > start:
+        lines = transcribe_window(job, state, start, cut)
+        state["pending"].extend(lines)
+        state["committed"] = cut
+        write_json(job / "state.json", state)
+    jobs.send_lines(job, state, final=final and state["committed"] >= end - 0.01)
+
+
+def finish(job: Path, state: dict) -> None:
+    """Recording is over: transcribe whatever is left and close the note."""
+    end = available(job)
+    while state["committed"] < end - 0.01:
+        advance(job, state, final=True)
+    jobs.send_lines(job, state, final=True)
+    if state.get("parts_sent", 0) == 0:
+        state["status"] = "skipped"  # nothing was said
+        write_json(job / "state.json", state)
+
+
+def _cut(job: Path, start: float, end: float, max_len: float) -> float:
+    lo, hi = start + MIN_CHUNK, min(end, start + max_len)
+    if hi <= lo:
+        return end
+    chans = [audio.read_range(job / f"{c}.wav", lo, hi) for c in CHANNELS if (job / f"{c}.wav").exists()]
+    return audio.quietest_point(chans, lo)
+
+
+def transcribe_window(job: Path, state: dict, start: float, end: float) -> list[str]:
+    found: dict[str, list[Segment]] = {}
+    with tempfile.TemporaryDirectory() as tmp:
+        for c, speaker in CHANNELS.items():
+            path = job / f"{c}.wav"
+            if not path.exists():
+                continue
+            samples = audio.read_range(path, start, end)
+            if audio.voiced_seconds(samples) < 0.5:
+                found[c] = []
+                continue
+            clip = Path(tmp) / f"{c}.wav"
+            audio.write_samples(samples, clip)
+            segs = asr.transcribe(clip, speaker, threads=THREADS)
+            found[c] = [Segment(s.start + start, s.end + start, s.text, s.speaker) for s in segs]
+    system = found.get("system", [])
+    recent = [Segment(**d) for d in state.get("recent_system", [])]  # echo can straddle the cut
+    lines = transcript.format_lines(transcript.merge(found.get("mic", []), system, context=recent))
+    state["recent_system"] = [dataclasses.asdict(s) for s in system if s.end > end - 10]
+    log.info("%s: live piece %.0f-%.0fs -> %d lines", job.name, start, end, len(lines))
+    return lines
