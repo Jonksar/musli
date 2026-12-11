@@ -94,6 +94,11 @@ def _run(path: Path) -> str:
             if state["status"] == "live":
                 advance(job, state, final=False)
             # still "listening": wait for more speech
+        except FileNotFoundError:
+            if path.exists():  # a real missing file (whisper-cli, a model), not the rename below
+                log.exception("%s: live step failed; retrying", path.name)
+            else:  # the capture app renamed <id>.recording to <id> mid-step; state is still in memory
+                log.info("%s: folder renamed during a step; continuing", path.name)
         except granola.NeedsLogin:
             if not state.get("notified_login"):
                 jobs.notify("Estonian transcript is being written. Run `granola-et login` so it can reach Granola.")

@@ -8,7 +8,7 @@
 set -euo pipefail
 
 ROOT=${0:A:h}
-DATA="$HOME/Library/Application Support/granola-et"
+DATA="${GRANOLA_ET_HOME:-$HOME/Library/Application Support/granola-et}"
 APP="$DATA/GranolaET.app"
 AGENTS="$HOME/Library/LaunchAgents"
 WATCH=com.granola-et.capture

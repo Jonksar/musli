@@ -1,5 +1,5 @@
 """Score a hypothesis transcript against a reference: WER, CER, and WER with numbers spelled out.
-usage: uv run python score.py ref.txt hyp.txt"""
+usage: uv run python tools/score.py ref.txt hyp.txt"""
 import re, sys
 import jiwer
 

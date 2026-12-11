@@ -1,6 +1,6 @@
 """Word error rate of the Estonian model vs multilingual large-v3-turbo on FLEURS et_ee test clips.
 
-usage: uv run python benchmark.py <fleurs_dir_with_test.tsv_and_test/> [N]
+usage: uv run python tools/benchmark.py <fleurs_dir_with_test.tsv_and_test/> [N]
 """
 
 from __future__ import annotations

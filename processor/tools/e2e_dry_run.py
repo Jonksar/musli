@@ -1,7 +1,7 @@
 """Run the real pipeline (language ID + transcription) on a job folder, but capture the Granola
 import instead of sending it. Works on a copy; the source folder is left untouched.
 
-usage: uv run python e2e_dry_run.py <folder with mic.wav/system.wav> <out.json>
+usage: uv run python tools/e2e_dry_run.py <folder with mic.wav/system.wav> <out.json>
 """
 
 from __future__ import annotations

@@ -1,7 +1,7 @@
 """Simulate a meeting for live mode: write mic.wav / system.wav as they grow (like the capture app),
 run the live processor against them, then finalize (meta.json + rename) like the capture app.
 
-usage: uv run python simulate_live.py mic.wav system.wav out.json [--real-import TITLE] [--speed X]
+usage: uv run python tools/simulate_live.py mic.wav system.wav out.json [--real-import TITLE] [--speed X]
 Without --real-import, Granola calls are recorded, not sent.
 """
 
