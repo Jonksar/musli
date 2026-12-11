@@ -1,6 +1,6 @@
-# granola-et
+# müsli
 
-granola-et is an unofficial macOS companion for people who record Estonian meetings in [Granola](https://granola.ai). It transcribes locally with TalTech's Estonian Whisper model and sends text in batches to a separate private Granola note while the meeting is still running. Granola's original note stays unchanged.
+müsli is an unofficial macOS companion for people who record Estonian meetings in [Granola](https://granola.ai). It transcribes locally with TalTech's Estonian Whisper model and sends text in batches to a separate private Granola note while the meeting is still running. Granola's original note stays unchanged.
 
 In a five-minute simulation, the first part was readable from Granola before the audio finished. All 11 parts landed in one note. On 40 Estonian test clips, TalTech had a lower word error rate than multilingual Whisper on the same audio. See [the benchmark and its limits](#accuracy).
 
@@ -19,7 +19,7 @@ You need:
 
 ```bash
 brew install whisper.cpp ffmpeg
-git clone https://github.com/Jonksar/granola-et.git ~/granola-et
+git clone https://github.com/Jonksar/musli.git ~/granola-et
 cd ~/granola-et && ./install.sh
 processor/.venv/bin/granola-et login
 ```
