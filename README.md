@@ -99,3 +99,7 @@ Scripts in [`processor/tools/`](processor/tools):
 - `benchmark.py` and `score.py` produce the accuracy numbers above.
 
 Set `GRANOLA_ET_HOME=/some/folder` to build, download models and keep data somewhere other than the default, for example to test a branch without touching a running install. Don't run `./install.sh` without arguments with it set, since the agents it loads are shared.
+
+## License
+
+[MIT](LICENSE). The models are licensed separately by their authors; the TalTech Estonian model is MIT.
