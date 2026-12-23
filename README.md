@@ -77,6 +77,7 @@ In English: thanks for coming, three topics today, starting with the budget. Mar
 - **Live, a little behind.** müsli needs about a minute of speech to identify the language. In the simulation, the first text reached Granola about two minutes into the meeting, and more followed roughly every half minute. After Granola stops, müsli waits two minutes in case recording resumes, then closes the note.
 - **Numbers as words.** The Estonian model writes "kaksteist tuhat viissada eurot" rather than "12 500 eurot".
 - **Estonian only.** If the meeting is in another language, or has under a minute of speech, no note is created.
+- **An import can start over.** Granola closes an unfinished import after 24 hours. müsli then writes the transcript to a new note and leaves the unfinished one. Check that the new note starts at the beginning before you delete the old one: if the import began before you updated to this version, the new note holds only the rest.
 
 ## Accuracy
 
