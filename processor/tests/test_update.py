@@ -21,11 +21,14 @@ STUBS = {
 label=${2##*/}
 case $1 in
   print) [ -f "$HOME/launchd/$label" ]; exit ;;
-  bootstrap) label=$(basename "$3" .plist); cp "$3" "$HOME/launchd/$label" ;;
+  bootstrap)
+    label=$(basename "$3" .plist)
+    ! grep -q REJECT "$3" || exit 5
+    cp "$3" "$HOME/launchd/$label" ;;
   bootout)
     rm "$HOME/launchd/$label" 2>/dev/null || exit 3
-    # launchd kills what the agent is running
-    [ "$label" != com.granola-et.update ] || pkill -f "$HOME/musli/update.sh" ;;
+    # launchd kills what the agent is running (-a: also when that is what called this)
+    [ "$label" != com.granola-et.update ] || pkill -a -f "$HOME/musli/update.sh" ;;
 esac
 echo "$1 $label" >> "$HOME/launchctl.log"
 """,
@@ -33,7 +36,10 @@ echo "$1 $label" >> "$HOME/launchctl.log"
 echo "$PWD $*" >> "$HOME/uv.log"
 [ ! -f FAIL_SYNC ] || exit 1
 [ "$PWD" != "$(cat "$HOME/uv-fails-in" 2>/dev/null)" ] || exit 1
+[ ! -f "$HOME/during-sync" ] || . "$HOME/during-sync"
 mkdir -p .venv/bin
+printf '#!/bin/sh\\n[ ! -f "%s/BROKEN_LIVE" ]\\n' "$PWD" > .venv/bin/python
+chmod +x .venv/bin/python
 printf '#!/bin/sh\\n[ ! -f "%s/BROKEN" ]\\n' "$PWD" > .venv/bin/granola-et
 chmod +x .venv/bin/granola-et
 """,
@@ -41,6 +47,9 @@ chmod +x .venv/bin/granola-et
     "security": "exit 1\n",
     "curl": "exit 1\n",  # offline
 }
+
+
+CHANGED_APP = "int main(int argc, char **argv) { return argc > 1 ? 0 : 3; }\n"  # 3: started without a command
 
 
 class Mac:
@@ -81,16 +90,16 @@ class Mac:
         self.push()
         self.git("clone", "-q", str(self.origin), str(self.clone), cwd=tmp)
 
-    def run(self, *cmd, cwd=None, check=True, **env):
-        done = subprocess.run(cmd, cwd=cwd or self.clone, env={**self.env, **env}, capture_output=True, text=True, timeout=120)
+    def run(self, *cmd, cwd=None, check=True):
+        done = subprocess.run(cmd, cwd=cwd or self.clone, env=self.env, capture_output=True, text=True, timeout=120)
         assert not check or done.returncode == 0, done.stdout + done.stderr
         return done
 
     def git(self, *args, cwd=None) -> str:
         return self.run("git", *args, cwd=cwd).stdout.strip()
 
-    def install(self, *args, check=True, **env):
-        return self.run("/bin/zsh", "-f", str(self.clone / "install.sh"), *args, check=check, **env)
+    def install(self, *args, check=True):
+        return self.run("/bin/zsh", "-f", str(self.clone / "install.sh"), *args, check=check)
 
     def release(self, path: str = "processor/app.py", text: str = "version = 2\n") -> str:
         """Commit a file to main on the remote; returns the commit."""
@@ -109,9 +118,9 @@ class Mac:
         self.git("push", "-q", "origin", "main", cwd=self.dev)
         return self.git("rev-parse", "HEAD", cwd=self.dev)
 
-    def update(self, **env) -> str:
+    def update(self) -> str:
         """Run the updater as its agent does; returns the result line that `install.sh status` shows."""
-        self.run("/bin/zsh", "-f", str(self.clone / "update.sh"), cwd="/", check=False, **env)
+        self.run("/bin/zsh", "-f", str(self.clone / "update.sh"), cwd="/", check=False)
         return self.status()
 
     def status(self) -> str:
@@ -256,10 +265,15 @@ def test_failed_fetch_is_retried(mac):
     [
         ("processor/FAIL_SYNC", "yes", None),
         ("processor/BROKEN", "yes", None),
+        ("processor/BROKEN_LIVE", "yes", None),
+        ("capture/main.m", "int main(void) { return 1; }\n", "int main(void) { return 0; }\n"),
         ("capture/main.m", "not C", "int main(void) { return 0; }\n"),
         ("update.sh", "main() {\n", (REPO / "update.sh").read_text()),
     ],
-    ids=["sync fails", "command does not start", "app does not compile", "updater does not parse"],
+    ids=[
+        "sync fails", "command does not start", "live mode does not start", "app does not start",
+        "app does not compile", "updater does not parse",
+    ],
 )
 def test_broken_version_is_never_installed(mac, path, broken, fixed):
     old, app = mac.head, mac.app.read_bytes()
@@ -304,7 +318,7 @@ def test_comment_in_the_recorder_keeps_the_app_and_its_permission(mac):
 
 
 def test_changed_recorder_is_reloaded_and_announced(mac):
-    mac.release("capture/main.m", "int main(void) { return 3; }\n")
+    mac.release("capture/main.m", CHANGED_APP)
     status = mac.update()
     assert subprocess.run([mac.app]).returncode == 3
     assert mac.read("launchctl.log").split("\n")[:-1] == [f"bootout {CAPTURE}", f"bootstrap {CAPTURE}"]
@@ -314,7 +328,7 @@ def test_changed_recorder_is_reloaded_and_announced(mac):
 
 def test_recorder_is_not_replaced_when_a_recording_starts_meanwhile(mac):
     before = mac.app.read_bytes()
-    mac.release("capture/main.m", "int main(void) { return 3; }\n")
+    mac.release("capture/main.m", CHANGED_APP)
     mac.git("pull", "-q")
     recording = mac.queue / "20261223-100000.recording"
     recording.mkdir()
@@ -341,7 +355,7 @@ def test_agent_left_unloaded_by_an_interrupted_update_is_loaded(mac):
 
 def test_update_agent_reloads_itself_after_it_has_finished(mac):
     mac.replace("install.sh", "<integer>900</integer>", "<integer>800</integer>")
-    assert "updated" in mac.update(XPC_SERVICE_NAME=UPDATE)
+    assert "updated" in mac.update()
     deadline = time.monotonic() + 20
     while (mac.loaded(UPDATE) or {}).get("StartInterval") != 800 and time.monotonic() < deadline:
         time.sleep(0.1)
@@ -433,7 +447,7 @@ def test_agent_that_cannot_be_restarted_is_reported_and_retried(mac):
 
 
 def test_permission_notice_survives_an_interrupted_replacement(mac):
-    mac.release("capture/main.m", "int main(void) { return 3; }\n")
+    mac.release("capture/main.m", CHANGED_APP)
     shutil.rmtree(mac.data / "GranolaET.app")
     mac.update()
     assert "microphone" in mac.read("notifications.log")
@@ -449,3 +463,44 @@ def test_installer_and_updater_do_not_run_at_once(mac):
         with pytest.raises(subprocess.TimeoutExpired):
             subprocess.run(["/bin/zsh", "-f", mac.clone / "install.sh", "disable"], env=mac.env, timeout=3)
         assert mac.loaded(CAPTURE)
+
+
+def test_agent_launchd_rejects_does_not_replace_the_running_one(mac):
+    mac.replace("install.sh", "<integer>1800</integer>", "<integer>REJECT</integer>")
+    assert "failed" in mac.update()
+    assert mac.loaded(DRAIN)["StartInterval"] == 1800
+    mac.replace("install.sh", "<integer>REJECT</integer>", "<integer>1700</integer>")
+    mac.update()
+    assert mac.loaded(DRAIN)["StartInterval"] == 1700
+
+
+def test_failure_after_a_manual_pull_does_not_claim_to_have_gone_back(mac):
+    mac.release()
+    mac.git("pull", "-q")
+    (mac.home / "uv-fails-in").write_text(f"{mac.clone}/processor")
+    status = mac.update()
+    assert "failed" in status and "back on" not in status
+
+
+def test_updates_on_says_when_everything_is_disabled(mac):
+    mac.install("disable")
+    assert "disabled" in mac.install("updates", "on").stdout
+
+
+def test_waits_for_a_recording_that_starts_during_the_build(mac):
+    old = mac.head
+    mac.release()
+    (mac.home / "during-sync").write_text(f'mkdir -p "{mac.queue}/20261223-100000.recording"\n')
+    assert "recording" in mac.update()
+    assert mac.head == old
+
+
+def test_no_processing_can_start_while_an_update_is_installed(mac):
+    mac.release()
+    (mac.home / "during-sync").write_text(
+        f'[ "$PWD" != "{mac.clone}/processor" ] || '
+        f'/usr/bin/lockf -kst 0 "{mac.queue}/.lock" touch "$HOME/processing-started" || touch "$HOME/processing-refused"\n'
+    )
+    assert "updated" in mac.update()
+    assert (mac.home / "processing-refused").exists()
+    assert not (mac.home / "processing-started").exists()

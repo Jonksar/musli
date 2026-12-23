@@ -69,6 +69,8 @@ main() { # one function, so all of it is in memory before the fast-forward repla
     /bin/zsh -n "$STAGE/update.sh" &&
     GRANOLA_ET_HOME="$STAGE/data" /bin/zsh -f "$STAGE/install.sh" build &&
     GRANOLA_ET_HOME="$STAGE/data" "$STAGE/processor/.venv/bin/granola-et" status &&
+    "$STAGE/processor/.venv/bin/python" -c "import granola_et.live" &&
+    "$STAGE/data/GranolaET.app/Contents/MacOS/granola-et-capture" probe > /dev/null &&
     /bin/zsh -f "$STAGE/install.sh" models ||
     finish "failed: ${target:0:7} does not build or start; still running ${applied:0:7}, will retry" 1
 
@@ -81,6 +83,7 @@ main() { # one function, so all of it is in memory before the fast-forward repla
     75) finish "waiting to finish installing ${target:0:7}: a recording is open" 0 ;;
     76) finish "failed: ${target:0:7} is installed but an agent did not restart; will retry" 1 ;;
   esac
+  [[ $before != $target ]] || finish "failed: could not finish installing ${target:0:7}; will retry" 1
   git_ reset -q --keep $before && (cd "$ROOT/processor" && uv sync -q --frozen)
   finish "failed: could not install ${target:0:7}; back on ${before:0:7}, will retry" 1
 }

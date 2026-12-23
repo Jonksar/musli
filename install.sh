@@ -25,7 +25,7 @@ NEW="$STATE/new.app"
 models() {
   local dir="$DATA/models" hf=https://huggingface.co
   mkdir -p "$dir"
-  fetch() { [[ -s "$dir/$1" ]] || { echo "downloading $1"; curl -fL --progress-bar -o "$dir/$1.part" "$2" && mv "$dir/$1.part" "$dir/$1"; }; }
+  fetch() { [[ -s "$dir/$1" ]] || { echo "downloading $1"; curl -fL --progress-bar --speed-limit 1 --speed-time 60 -o "$dir/$1.part" "$2" && mv "$dir/$1.part" "$dir/$1"; }; }
   fetch ggml-et-turbo-2604.bin "$hf/TalTechNLP/whisper-large-v3-turbo-et-verbatim-2604/resolve/main/ggml/ggml-model.bin"
   fetch ggml-large-v3-turbo.bin "$hf/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo.bin"
   fetch ggml-silero-v5.1.2.bin "$hf/ggml-org/whisper-vad/resolve/main/ggml-silero-v5.1.2.bin"
@@ -91,7 +91,7 @@ apply() {
   local recordings=("$DATA"/queue/*.recording(N))
   (( $#recordings == 0 )) || exit 75
   replace_app
-  refresh || exit 76
+  refresh from-updater || exit 76
   record_version
 }
 
@@ -124,9 +124,17 @@ unload() { # bootout is asynchronous: wait until launchd has really let go
 
 loaded() { launchctl print "gui/$UID/$1" >/dev/null 2>&1; }
 
-load() { # (re)start an agent from the plist agent() wrote
+load() { # (re)start an agent from the plist agent() wrote; if that fails, go back to the previous one
+  local previous="$STATE/$1.previous"
+  rm -f "$previous"
+  [[ ! -f "$AGENTS/$1.plist" ]] || cp "$AGENTS/$1.plist" "$previous"
   unload $1
-  cp "$STATE/$1.plist" "$AGENTS/$1.plist" || return 1
+  if cp "$STATE/$1.plist" "$AGENTS/$1.plist" && bootstrap $1; then return 0; fi
+  if [[ -f "$previous" ]]; then cp "$previous" "$AGENTS/$1.plist" && bootstrap $1 || true; fi
+  return 1
+}
+
+bootstrap() {
   for _ in {1..5}; do
     if launchctl bootstrap "gui/$UID" "$AGENTS/$1.plist"; then
       [[ $1 != $WATCH ]] || code_hash "$APP" > "$STATE/watching"
@@ -172,16 +180,17 @@ enable() {
   echo "enabled: ${(f)$(agents)}"
 }
 
-refresh() { # restart only the agents that changed
+refresh() { # restart only the agents that changed; from-updater: update.sh is waiting for this to finish
   [[ -f "$AGENTS/$WATCH.plist" ]] || return 0  # disabled
   write_agents
   local label
   for label in $(agents); do
     if current $label; then continue; fi
-    if [[ $label == $UPDATE && ${XPC_SERVICE_NAME:-} == $UPDATE ]]; then
-      # Stopping the agent this runs in would end the update half-way: do it once update.sh is done.
-      ( while kill -0 $PPID 2>/dev/null; do sleep 0.2; done
-        if [[ -f "$AGENTS/$UPDATE.plist" ]]; then load $UPDATE; fi ) &!  # not turned off meanwhile
+    if [[ $label == $UPDATE && ${1:-} == from-updater ]]; then
+      # Stopping the agent that runs update.sh would end the update half-way: wait for update.sh to finish and
+      # release the lock. If the agent was not turned off meanwhile, reload it, or have the next run retry.
+      ( zsystem flock "$STATE/lock"
+        [[ ! -f "$AGENTS/$UPDATE.plist" ]] || load $UPDATE || rm -f "$STATE/applied" ) &!
     else
       load $label || return 1
     fi
@@ -196,6 +205,7 @@ updates() {
       rm -f "$AGENTS/$UPDATE.plist" ;;
     on)
       rm -f "$STATE/updates-off"
+      [[ -f "$AGENTS/$WATCH.plist" ]] || echo "müsli is disabled; ./install.sh starts it, with automatic updates"
       refresh ;;
     *) usage ;;
   esac
