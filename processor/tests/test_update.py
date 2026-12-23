@@ -5,7 +5,6 @@ ask which version of an agent launchd would be running.
 """
 
 import fcntl
-import os
 import plistlib
 import shutil
 import subprocess
