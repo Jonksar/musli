@@ -36,8 +36,8 @@ build() {
   (cd "$ROOT/processor" && uv sync -q)
 }
 
-agent() { # label, program args..., extra plist xml
-  local label=$1 extra=$2; shift 2
+agent() { # label, process type, extra plist xml, program args...
+  local label=$1 type=$2 extra=$3; shift 3
   local args=""
   for a in "$@"; do args+="    <string>${a}</string>\n"; done
   print -r -- "<?xml version=\"1.0\" encoding=\"UTF-8\"?>
@@ -50,7 +50,7 @@ agent() { # label, program args..., extra plist xml
 $(print -n -- $args)  </array>
   <key>StandardOutPath</key><string>$DATA/logs/$label.log</string>
   <key>StandardErrorPath</key><string>$DATA/logs/$label.log</string>
-  <key>ProcessType</key><string>Background</string>
+  <key>ProcessType</key><string>$type</string>
   <key>EnvironmentVariables</key>
   <dict><key>PATH</key><string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string></dict>
 $extra
@@ -65,12 +65,14 @@ unload() { # bootout is asynchronous: wait until launchd has really let go
 
 enable() {
   mkdir -p "$AGENTS"
-  agent $WATCH "  <key>RunAtLoad</key><true/>
+  # Interactive: at background priority a busy Mac starves the watcher, so it starts recording
+  # late and keeps the microphone open after Granola lets go.
+  agent $WATCH Interactive "  <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
   <key>AbandonProcessGroup</key><true/>
   <key>ThrottleInterval</key><integer>10</integer>" \
     "$APP/Contents/MacOS/granola-et-capture" watch --on-finish "$PROCESSOR" --on-start "$PROCESSOR"
-  agent $DRAIN "  <key>StartInterval</key><integer>1800</integer>
+  agent $DRAIN Background "  <key>StartInterval</key><integer>1800</integer>
   <key>RunAtLoad</key><true/>" \
     "$PROCESSOR" drain
   for label in $WATCH $DRAIN; do
