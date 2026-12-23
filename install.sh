@@ -55,7 +55,7 @@ replace_app() {
     mv "$NEW" "$APP"
     old=${old:-$(cat "$STATE/watching" 2>/dev/null || true)}
     if [[ -n $old && $new != $old ]]; then
-      date '+%F %T' > "$STATE/rebuilt"
+      echo "recorder replaced: if macOS asks again for the microphone or system audio, allow both"
       osascript -e 'display notification "The recorder was rebuilt. If macOS asks again for the microphone or system audio, allow both, or meetings are not recorded." with title "Granola Estonian transcripts"' >/dev/null 2>&1 || true
     fi
   fi
@@ -91,7 +91,7 @@ apply() {
   local recordings=("$DATA"/queue/*.recording(N))
   (( $#recordings == 0 )) || exit 75
   replace_app
-  refresh from-updater || exit 76
+  refresh || exit 76
   record_version
 }
 
@@ -180,13 +180,13 @@ enable() {
   echo "enabled: ${(f)$(agents)}"
 }
 
-refresh() { # restart only the agents that changed; from-updater: update.sh is waiting for this to finish
+refresh() { # restart only the agents that changed; part of apply(), so update.sh is waiting for this
   [[ -f "$AGENTS/$WATCH.plist" ]] || return 0  # disabled
   write_agents
   local label
   for label in $(agents); do
     if current $label; then continue; fi
-    if [[ $label == $UPDATE && ${1:-} == from-updater ]]; then
+    if [[ $label == $UPDATE ]]; then
       # Stopping the agent that runs update.sh would end the update half-way: wait for update.sh to finish and
       # release the lock. If the agent was not turned off meanwhile, reload it, or have the next run retry.
       ( zsystem flock "$STATE/lock"
@@ -205,8 +205,12 @@ updates() {
       rm -f "$AGENTS/$UPDATE.plist" ;;
     on)
       rm -f "$STATE/updates-off"
-      [[ -f "$AGENTS/$WATCH.plist" ]] || echo "müsli is disabled; ./install.sh starts it, with automatic updates"
-      refresh ;;
+      if [[ -f "$AGENTS/$WATCH.plist" ]]; then
+        write_agents
+        load $UPDATE  # only this one: the next update restarts the others, once nothing is recording
+      else
+        echo "müsli is disabled; ./install.sh starts it, with automatic updates"
+      fi ;;
     *) usage ;;
   esac
   status
@@ -218,9 +222,6 @@ status() {
   echo "last update:       $(grep ' updated ' "$log" 2>/dev/null | tail -1)"
   echo "last check:        ${(j:, :)${(f)$(cat "$STATE/result" 2>/dev/null)}}"
   if loaded $UPDATE; then echo "automatic updates: on"; else echo "automatic updates: off"; fi
-  if [[ -f "$STATE/rebuilt" ]]; then
-    echo "recorder rebuilt:  $(<"$STATE/rebuilt"). If macOS asks for the microphone or system audio again, allow both."
-  fi
 }
 
 disable() {

@@ -295,6 +295,7 @@ def test_clone_goes_back_when_its_own_sync_fails(mac):
     assert "failed" in mac.update()
     assert mac.head == old
     assert mac.read("uv.log").count(f"{mac.clone}/processor sync") == 2  # and once more for the old version
+    assert "back on" not in mac.status()  # that failed too
     (mac.home / "uv-fails-in").unlink()
     mac.update()
     assert mac.head == new
@@ -323,7 +324,8 @@ def test_changed_recorder_is_reloaded_and_announced(mac):
     assert subprocess.run([mac.app]).returncode == 3
     assert mac.read("launchctl.log").split("\n")[:-1] == [f"bootout {CAPTURE}", f"bootstrap {CAPTURE}"]
     assert "microphone" in mac.read("notifications.log")
-    assert "microphone" in status
+    assert "microphone" in mac.read(f"data/logs/{UPDATE}.log")
+    assert "microphone" not in status  # it would stay there after the permission was given
 
 
 def test_recorder_is_not_replaced_when_a_recording_starts_meanwhile(mac):
@@ -504,3 +506,55 @@ def test_no_processing_can_start_while_an_update_is_installed(mac):
     assert "updated" in mac.update()
     assert (mac.home / "processing-refused").exists()
     assert not (mac.home / "processing-started").exists()
+
+
+def test_goes_back_completely_when_only_the_new_version_fails(mac):
+    old = mac.head
+    mac.release()
+    failed = f"{mac.home}/failed-once"
+    (mac.home / "during-sync").write_text(
+        f'[ "$PWD" != "{mac.clone}/processor" ] || [ -f "{failed}" ] || {{ touch "{failed}"; exit 1; }}\n'
+    )
+    assert f"back on {old[:7]}" in mac.update()
+    assert mac.head == old
+
+
+@pytest.mark.parametrize(
+    "meanwhile",
+    ['git -C "{clone}" switch -q -c experiment', 'echo mine >> "{clone}/capture/Info.plist"', 'git -C "{clone}" commit -q --allow-empty -m mine'],
+    ids=["another branch", "an edit", "a commit"],
+)
+def test_skips_when_the_clone_is_used_during_the_build(mac, meanwhile):
+    mac.release()
+    hook = mac.home / "during-sync"
+    hook.write_text(f'rm "{hook}"; ' + meanwhile.format(clone=mac.clone) + "\n")
+    applied = mac.read("data/state/applied")
+    assert "skipped" in mac.update()
+    assert (mac.clone / "processor/app.py").read_text() == "version = 1\n"
+    assert mac.read("data/state/applied") == applied
+
+
+def test_version_that_hangs_is_not_installed(mac):
+    old = mac.replace("update.sh", "limit 300", "limit 3")
+    mac.update()
+    mac.release("capture/main.m", "#include <unistd.h>\nint main(void) { for (;;) sleep(1); }\n")
+    assert "failed" in mac.update()
+    assert mac.head == old
+    new = mac.release("capture/main.m", "int main(void) { return 0; }\n")
+    mac.update()
+    assert mac.head == new
+
+
+def test_turning_updates_on_does_not_restart_the_recorder(mac):
+    mac.install("updates", "off")
+    mac.replace("install.sh", "<integer>10</integer>", "<integer>11</integer>")
+    mac.git("pull", "-q")
+    recording = mac.queue / "20261223-100000.recording"
+    recording.mkdir()
+    mac.forget()
+    mac.install("updates", "on")
+    assert mac.loaded(UPDATE)
+    assert CAPTURE not in mac.read("launchctl.log")
+    recording.rmdir()
+    mac.update()
+    assert mac.loaded(CAPTURE)["ThrottleInterval"] == 11

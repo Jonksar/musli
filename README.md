@@ -57,7 +57,7 @@ müsli updates itself. Every 15 minutes it checks this repository, and when `mai
 - **Never during a meeting.** An update waits until nothing is being recorded or transcribed.
 - **A broken version is not installed.** Each version is first built and started in a scratch folder. If that or the download fails, the version you have keeps running and müsli tries again at the next check.
 - **Your own changes are safe.** It only fast-forwards a clone that is on `main` with no local commits or edited files; otherwise it skips the update. Files git doesn't track are left alone.
-- **Microphone permission.** macOS ties the permission to the exact capture app, so the app is replaced only when its code changed. When that happens you get a notification: allow the microphone and system audio if macOS asks again, or meetings are not recorded.
+- **Microphone permission.** macOS ties the permission to the exact capture app, so the app is replaced only when its code changed. When that happens you get a notification, and the update log says so: allow the microphone and system audio if macOS asks again, or meetings are not recorded.
 
 The updater is [`update.sh`](update.sh), and it logs to `logs/com.granola-et.update.log`. If you installed müsli before December 23, 2026, run `git pull && ./install.sh` once to get it.
 
@@ -116,7 +116,7 @@ Scripts in [`processor/tools/`](processor/tools):
 - `e2e_dry_run.py <folder with mic.wav and system.wav> out.json` runs the after-the-meeting pass on a folder without importing.
 - `benchmark.py` and `score.py` produce the accuracy numbers above.
 
-Set `GRANOLA_ET_HOME=/some/folder` to build, download models and keep data somewhere other than the default, for example to test a branch without touching a running install. Don't run `./install.sh` without arguments with it set, since the agents it loads are shared.
+Set `GRANOLA_ET_HOME=/some/folder` to build, download models and keep data somewhere other than the default, for example to test a branch without touching a running install. With it set, use only `./install.sh models`, `build` and `status`: the other commands change the background agents, which are shared with the running install.
 
 ## License
 

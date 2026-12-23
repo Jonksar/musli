@@ -29,6 +29,13 @@ finish() { # result, exit status: record the result, and log it unless it only r
   exit $2
 }
 
+guard() { # stop unless the clone is on a clean main
+  [[ "$(git_ symbolic-ref --short -q HEAD)" == main ]] || finish "skipped: $ROOT is not on main" 1
+  [[ -z "$(git_ status --porcelain --untracked-files=no)" ]] || finish "skipped: $ROOT has local changes" 1
+}
+
+limit() { perl -e 'alarm shift; exec @ARGV or exit 127' "$@"; } # seconds, command...
+
 recording() { # is a meeting being recorded?
   local open=("$QUEUE"/*.recording(N))
   (( $#open ))
@@ -55,12 +62,11 @@ main() { # one function, so all of it is in memory before the fast-forward repla
   exec >> "$DATA/logs/com.granola-et.update.log" 2>&1 < /dev/null
 
   local before target applied
-  [[ "$(git_ symbolic-ref --short -q HEAD)" == main ]] || finish "skipped: $ROOT is not on main" 1
   git_ fetch -q origin main || finish "fetch failed; will retry" 1
   before=$(git_ rev-parse HEAD) target=$(git_ rev-parse FETCH_HEAD)
   applied=$(cat "$STATE/applied" 2>/dev/null)
   [[ $before == $target && $applied == $target ]] && finish "up to date" 0
-  [[ -z "$(git_ status --porcelain --untracked-files=no)" ]] || finish "skipped: $ROOT has local changes" 1
+  guard
   git_ merge-base --is-ancestor HEAD $target || finish "skipped: main has local commits" 1
 
   recording && finish "waiting to install ${target:0:7}: a recording is open" 0
@@ -68,14 +74,16 @@ main() { # one function, so all of it is in memory before the fast-forward repla
   git_ archive $target | tar -x -C "$STAGE" &&
     /bin/zsh -n "$STAGE/update.sh" &&
     GRANOLA_ET_HOME="$STAGE/data" /bin/zsh -f "$STAGE/install.sh" build &&
-    GRANOLA_ET_HOME="$STAGE/data" "$STAGE/processor/.venv/bin/granola-et" status &&
-    "$STAGE/processor/.venv/bin/python" -c "import granola_et.live" &&
-    "$STAGE/data/GranolaET.app/Contents/MacOS/granola-et-capture" probe > /dev/null &&
+    GRANOLA_ET_HOME="$STAGE/data" limit 300 "$STAGE/processor/.venv/bin/granola-et" status &&
+    limit 300 "$STAGE/processor/.venv/bin/python" -c "import granola_et.live" &&
+    limit 300 "$STAGE/data/GranolaET.app/Contents/MacOS/granola-et-capture" probe > /dev/null &&
     /bin/zsh -f "$STAGE/install.sh" models ||
     finish "failed: ${target:0:7} does not build or start; still running ${applied:0:7}, will retry" 1
 
   recording && finish "waiting to install ${target:0:7}: a recording is open" 0
   processing && finish "waiting to install ${target:0:7}: a recording is being processed" 0
+  guard # the build took a while: check again
+  [[ "$(git_ rev-parse HEAD)" == $before ]] || finish "skipped: main has local commits" 1
   git_ merge -q --ff-only --no-overwrite-ignore $target || finish "failed: cannot fast-forward to ${target:0:7}; will retry" 1
   /bin/zsh -f "$ROOT/install.sh" apply
   case $? in
@@ -84,8 +92,10 @@ main() { # one function, so all of it is in memory before the fast-forward repla
     76) finish "failed: ${target:0:7} is installed but an agent did not restart; will retry" 1 ;;
   esac
   [[ $before != $target ]] || finish "failed: could not finish installing ${target:0:7}; will retry" 1
-  git_ reset -q --keep $before && (cd "$ROOT/processor" && uv sync -q --frozen)
-  finish "failed: could not install ${target:0:7}; back on ${before:0:7}, will retry" 1
+  if [[ "$(git_ symbolic-ref --short -q HEAD)" == main ]] && git_ reset -q --keep $before && (cd "$ROOT/processor" && uv sync -q --frozen); then
+    finish "failed: could not install ${target:0:7}; back on ${before:0:7}, will retry" 1
+  fi
+  finish "failed: could not install ${target:0:7} or fully restore ${before:0:7}; will retry" 1
 }
 
 main "$@"
