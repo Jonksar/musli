@@ -28,6 +28,10 @@ class NeedsLogin(RuntimeError):
     pass
 
 
+class ImportExpired(RuntimeError):
+    """Granola takes the parts of one import only within 24 hours of the first."""
+
+
 class KeychainStorage(TokenStorage):
     async def get_tokens(self) -> OAuthToken | None:
         raw = keyring.get_password(config.KEYCHAIN_SERVICE, "tokens")
@@ -191,7 +195,8 @@ def import_part(args: dict) -> dict:
     except json.JSONDecodeError:
         data = None
     if not isinstance(data, dict) or not data.get("outcome"):
-        raise RuntimeError(f"import refused: {text[:300]}")
+        refusal = ImportExpired if "import has expired" in text else RuntimeError
+        raise refusal(f"import refused: {text[:300]}")
     outcome = str(data["outcome"])
     if outcome.startswith("existing") or "duplicate" in outcome or "reject" in outcome:
         # e.g. existing_meeting: Granola matched the recording it made itself and created nothing

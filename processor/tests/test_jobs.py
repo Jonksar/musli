@@ -1,6 +1,7 @@
 import json
 import time
 import wave
+from datetime import datetime, timedelta, timezone
 
 import numpy as np
 import pytest
@@ -174,3 +175,96 @@ def test_live_parts_hold_back_the_newest_second_and_close_on_final(queue, monkey
     assert fake.calls[1]["transcript"].splitlines()[-1] == "System audio [00:00:09]: Neli."
     assert fake.calls[1]["meeting_ended_at"]
     assert state["status"] == "imported" and state["pending"] == []
+
+
+class ExpiringGranola:
+    """Granola's side of an import, at the MCP call: parts of an upload are refused once it is expired."""
+
+    REFUSAL = ("This multi-part import has expired: all parts must be sent within 24 hours of the first part. "
+               "Start a new import, without upload_id.")
+
+    def __init__(self):
+        self.notes = {}  # upload_id -> lines received
+        self.expired = set()
+        self.fail_after = None  # drop the connection after this many accepted parts
+
+    def call(self, tool, args, interactive=False):
+        assert tool == "create_meeting_note_from_transcript"
+        if self.fail_after == 0:
+            self.fail_after = None
+            raise ConnectionError("network down")
+        upload = args.get("upload_id")
+        if upload in self.expired:
+            return self.REFUSAL
+        if upload is None:
+            assert args["title"] and args["meeting_started_at"] and args["allow_duplicate"] is True
+            upload = f"up_{len(self.notes) + 1}"
+            self.notes[upload] = []
+        self.notes[upload] += args["transcript"].splitlines()
+        if self.fail_after is not None:
+            self.fail_after -= 1
+        return json.dumps({"outcome": "created", "upload_id": upload, "url": f"https://notes.granola.ai/d/{upload}"})
+
+
+@pytest.fixture
+def expiring(monkeypatch):
+    fake = ExpiringGranola()
+    monkeypatch.setattr(granola, "call", fake.call)
+    monkeypatch.setattr(granola, "find_title", lambda s, e: None)
+    return fake
+
+
+LONG = [f"Microphone [00:{i // 60:02d}:{i % 60:02d}]: " + "sõna " * 400 for i in range(120)]  # three parts
+
+
+def interrupted_job(queue, fake):
+    """A job whose import broke off after the first part, more than 24 hours ago."""
+    job = make_job(queue)
+    (job / "state.json").write_text(json.dumps({"status": "transcribed", "pending": LONG}))
+    fake.fail_after = 1
+    assert jobs.process(job) == "failed"
+    assert 0 < len(fake.notes["up_1"]) < len(LONG)
+    fake.expired.add("up_1")
+    return job
+
+
+def test_expired_import_starts_a_new_note_with_the_whole_transcript(queue, expiring):
+    job = interrupted_job(queue, expiring)
+    assert jobs.process(job, force=True) == "imported"
+    assert expiring.notes["up_2"] == LONG
+    assert not job.exists()
+
+
+def test_expired_import_from_an_older_version_sends_what_is_left(queue, expiring):
+    # Older versions did not keep the lines they had sent.
+    job = interrupted_job(queue, expiring)
+    state = json.loads((job / "state.json").read_text())
+    del state["sent"]
+    (job / "state.json").write_text(json.dumps(state))
+    assert jobs.process(job, force=True) == "imported"
+    assert expiring.notes["up_2"] == LONG[len(expiring.notes["up_1"]):]
+
+
+def test_a_refusal_that_keeps_coming_back_makes_one_new_note_a_day(queue, expiring, monkeypatch):
+    job = interrupted_job(queue, expiring)
+    expiring.expired.add("up_2")
+    for _ in range(3):
+        assert jobs.process(job, force=True) == "failed"
+    assert set(expiring.notes) == {"up_1", "up_2"}
+    tomorrow = datetime.now(timezone.utc) + timedelta(hours=25)
+    monkeypatch.setattr(jobs, "_now", lambda: tomorrow)
+    assert jobs.process(job, force=True) == "imported"
+    assert expiring.notes["up_3"] == LONG
+
+
+def test_live_import_that_expires_mid_meeting_continues_in_a_new_note(queue, expiring):
+    job = make_job(queue, name="20261210-120000.recording")
+    lines = ["Microphone [00:00:01]: Üks.", "Microphone [00:00:05]: Kaks.", "Microphone [00:00:09]: Kolm."]
+    state = {"status": "live", "pending": lines[:2]}
+    jobs.send_lines(job, state, final=False)
+    expiring.expired.add("up_1")
+    state["pending"].append(lines[2])
+    jobs.send_lines(job, state, final=False)
+    assert expiring.notes["up_2"] == lines[:2]
+    jobs.send_lines(job, state, final=True)
+    assert expiring.notes["up_2"] == lines

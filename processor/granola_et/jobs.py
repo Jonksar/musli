@@ -1,7 +1,7 @@
 """Queue jobs written by the capture tool: identify language, transcribe, import, clean up.
 
 A job is <queue>/<id>/ with mic.wav, system.wav, meta.json. Progress lives in state.json so a
-restart resumes where it stopped; Granola's `source` id makes a repeated import a no-op.
+restart resumes where it stopped.
 """
 
 from __future__ import annotations
@@ -127,8 +127,30 @@ def send_lines(job: Path, state: dict, final: bool) -> None:
     Not final (live): lines sharing the newest timestamp are held back, because Granola refuses a part
     that starts at the same second the previous part ended. Final: everything goes, and the last part
     carries meeting_ended_at. Progress is saved after every part, and Granola ignores a resent part,
-    so a crash at any point resumes cleanly.
+    so a crash at any point resumes cleanly. An import that expired starts over as a new note. That note is
+    good for another 24 hours, so an earlier refusal is something else and must not make note after note.
     """
+    try:
+        _send_parts(job, state, final)
+    except granola.ImportExpired:
+        restarted = state.get("restarted_at")
+        if restarted and _now() - datetime.fromisoformat(restarted) < timedelta(hours=24):
+            raise
+        _restart_import(job, state)
+        _send_parts(job, state, final)
+
+
+def _restart_import(job: Path, state: dict) -> None:
+    """Queue the whole transcript for a new note. The unfinished one stays: Granola has no call to delete it."""
+    log.warning("%s: the import expired after %d part(s); starting a new note", job.name, state["parts_sent"])
+    state["pending"] = state.pop("sent", []) + state["pending"]
+    state["parts_sent"] = 0
+    state["restarted_at"] = _now().isoformat()
+    del state["upload_id"]
+    write_json(job / "state.json", state)
+
+
+def _send_parts(job: Path, state: dict, final: bool) -> None:
     pending: list[str] = state.get("pending", [])
     keep = 0
     if not final and pending:
@@ -169,7 +191,9 @@ def send_lines(job: Path, state: dict, final: bool) -> None:
                 log.info("%s: live note started %s", job.name, state["note_url"])
         state["outcome"] = result.get("outcome", state.get("outcome"))
         state["parts_sent"] = state.get("parts_sent", 0) + 1
-        state["pending"] = state["pending"][len(part.split("\n")):]
+        count = len(part.split("\n"))
+        state["sent"] = state.get("sent", []) + state["pending"][:count]
+        state["pending"] = state["pending"][count:]
         write_json(job / "state.json", state)
     if final:
         state["status"] = "imported"
