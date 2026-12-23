@@ -36,13 +36,30 @@ cd ~/musli && ./install.sh
 processor/.venv/bin/granola-et login
 ```
 
-`./install.sh` downloads the models, builds the small capture app, and starts two background agents that run from the folder you cloned into, so keep it there. `granola-et login` opens Granola's sign-in page in your browser. It uses Granola's official MCP connection and keeps its token in your macOS Keychain. Inside the install, müsli still goes by its working name, granola-et: that is the command, the data folder and the agent names.
+`./install.sh` downloads the models, builds the small capture app, and starts three background agents that run from the folder you cloned into, so keep it there. One of them [installs updates](#updates) by itself. `granola-et login` opens Granola's sign-in page in your browser. It uses Granola's official MCP connection and keeps its token in your macOS Keychain. Inside the install, müsli still goes by its working name, granola-et: that is the command, the data folder and the agent names.
 
-The first time Granola records, macOS asks whether "Granola Estonian Transcripts" may use the microphone and record system audio. Allow both. The app is signed locally rather than by a registered developer, so macOS may ask again after a rebuild.
+The first time Granola records, macOS asks whether "Granola Estonian Transcripts" may use the microphone and record system audio. Allow both. The app is signed locally rather than by a registered developer, so macOS may ask again after an update that changes the app.
 
 To check the Granola connection without a meeting, `processor/.venv/bin/granola-et selftest` imports a note titled "granola-et TEST - safe to delete".
 
 **Recording and privacy.** Get participants' consent where required before recording. müsli treats Granola using the microphone as the sign that Granola is recording; Granola has no official API for that. The call-audio capture also picks up other apps playing sound, and recording starts before the language is known. Audio stays on your Mac and is deleted once it is transcribed or found not to be Estonian. Only Estonian transcript text goes to Granola. A job that keeps failing to import is kept for up to seven days, then deleted. To stop it, see [Commands](#commands).
+
+## Updates
+
+müsli updates itself. Every 15 minutes it checks this repository, and when `main` has moved it installs the new version. **That means your Mac runs whatever is merged to `main` here, without asking you.** If you would rather read changes first, turn it off:
+
+```bash
+./install.sh updates off   # and `updates on` to turn it back on
+./install.sh update        # update now, also when automatic updates are off
+./install.sh status        # installed version, last update, last check, on or off
+```
+
+- **Never during a meeting.** An update waits until nothing is being recorded or transcribed.
+- **A broken version is not installed.** Each version is first built and started in a scratch folder. If that or the download fails, the version you have keeps running and müsli tries again at the next check.
+- **Your own changes are safe.** It only fast-forwards a clone that is on `main` with no local commits or edited files; otherwise it skips the update. Files git doesn't track are left alone.
+- **Microphone permission.** macOS ties the permission to the exact capture app, so the app is replaced only when its code changed. When that happens you get a notification: allow the microphone and system audio if macOS asks again, or meetings are not recorded.
+
+The updater is [`update.sh`](update.sh), and it logs to `logs/com.granola-et.update.log`. If you installed müsli before December 23, 2026, run `git pull && ./install.sh` once to get it.
 
 ## What you get, and what you don't
 
@@ -72,6 +89,7 @@ None of these compares with Granola's built-in transcription on the same audio. 
 | [`processor/granola_et/live.py`](processor/granola_et/live.py) | Started when recording begins. Identifies the language, transcribes the growing recording in 15–60 s pieces cut at pauses, and sends each piece as the next part of one Granola note. |
 | [`processor/granola_et/jobs.py`](processor/granola_et/jobs.py) | The after-the-meeting pass: finishes anything the live step could not, retries failed imports, and deletes audio and jobs when done. |
 | [`install.sh`](install.sh) | Downloads the models, builds and signs the app, loads the LaunchAgents. |
+| [`update.sh`](update.sh) | Installs new versions from `main`. See [Updates](#updates). |
 
 Models: [TalTechNLP/whisper-large-v3-turbo-et-verbatim-2604](https://huggingface.co/TalTechNLP/whisper-large-v3-turbo-et-verbatim-2604) for Estonian, [Whisper large-v3-turbo](https://huggingface.co/ggerganov/whisper.cpp) to identify the language, and Silero VAD to skip silence. All run locally through [whisper.cpp](https://github.com/ggml-org/whisper.cpp).
 
@@ -79,12 +97,12 @@ Models: [TalTechNLP/whisper-large-v3-turbo-et-verbatim-2604](https://huggingface
 
 ```bash
 ./install.sh disable    # stop the background agents, keep everything
-./install.sh            # rebuild and start them again
+./install.sh            # start them again, rebuilding if the source changed
 ./install.sh uninstall  # remove the app, agents, queue, logs and Keychain token (models kept)
 processor/.venv/bin/granola-et status   # anything waiting to import
 ```
 
-Everything müsli stores is in `~/Library/Application Support/granola-et`: `models/`, `queue/` (audio and state while a meeting is processed) and `logs/`. If a note doesn't appear, `logs/com.granola-et.capture.log` shows whether the recording was noticed and `logs/processor.log` shows the language check and the import.
+Everything müsli stores is in `~/Library/Application Support/granola-et`: `models/`, `queue/` (audio and state while a meeting is processed), `state/` (which version is installed) and `logs/`. If a note doesn't appear, `logs/com.granola-et.capture.log` shows whether the recording was noticed and `logs/processor.log` shows the language check and the import.
 
 ## Development
 

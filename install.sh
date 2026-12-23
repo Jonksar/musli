@@ -1,10 +1,14 @@
 #!/bin/zsh
-# Builds the capture app, installs the processor and loads the two LaunchAgents.
+# Builds the capture app, installs the processor and loads the three LaunchAgents.
 #   ./install.sh            download models (first run), build, install, enable
 #   ./install.sh models     download the models only (about 3.2 GB)
 #   ./install.sh build      build only
-#   ./install.sh disable    stop both agents, keep files
+#   ./install.sh status     installed version, last update, whether updates are automatic
+#   ./install.sh update     update to the newest version now
+#   ./install.sh updates off|on   turn automatic updates off or on
+#   ./install.sh disable    stop all agents, keep files
 #   ./install.sh uninstall  stop agents, remove app, agents, queue and Keychain entries (models kept)
+zmodload zsh/system
 set -euo pipefail
 
 ROOT=${0:A:h}
@@ -13,8 +17,10 @@ APP="$DATA/GranolaET.app"
 AGENTS="$HOME/Library/LaunchAgents"
 WATCH=com.granola-et.capture
 DRAIN=com.granola-et.drain
+UPDATE=com.granola-et.update
 PROCESSOR="$ROOT/processor/.venv/bin/granola-et"
-SDK=$(xcrun --show-sdk-path 2>/dev/null || echo /Library/Developer/CommandLineTools/SDKs/MacOSX.sdk)
+STATE="$DATA/state"  # what is installed: see update.sh
+NEW="$STATE/new.app"
 
 models() {
   local dir="$DATA/models" hf=https://huggingface.co
@@ -25,15 +31,68 @@ models() {
   fetch ggml-silero-v5.1.2.bin "$hf/ggml-org/whisper-vad/resolve/main/ggml-silero-v5.1.2.bin"
 }
 
-build() {
-  mkdir -p "$APP/Contents/MacOS" "$DATA/queue" "$DATA/logs"
+folders() {
+  mkdir -p "$DATA/queue" "$DATA/logs" "$STATE"
   chmod 700 "$DATA" "$DATA/queue"
-  clang -fobjc-arc -O2 -Wall -isysroot "$SDK" -mmacosx-version-min=14.4 \
-    -framework Foundation -framework CoreAudio -framework AVFoundation \
-    "$ROOT/capture/main.m" -o "$APP/Contents/MacOS/granola-et-capture"
-  cp "$ROOT/capture/Info.plist" "$APP/Contents/Info.plist"
-  codesign --force --sign - --identifier com.granola-et.capture "$APP"
-  (cd "$ROOT/processor" && uv sync -q)
+}
+
+# macOS ties the microphone permission to the app's code hash, so the installed app is replaced only
+# when capture/ changed and the result really is different code. Unchanged source builds the same hash.
+capture_source() { cat "$ROOT"/capture/*.* | shasum -a 256; }
+code_hash() { codesign -dvvv "$1" 2>&1 | sed -n 's/^CDHash=//p' || true; }
+
+compile() {
+  rm -rf "$NEW"
+  if [[ "$(cat "$STATE/capture" 2>/dev/null)" == "$(capture_source)" ]] && codesign --verify "$APP" 2>/dev/null; then return; fi
+  "$ROOT/capture/build.sh" "$NEW"
+}
+
+replace_app() {
+  [[ -d "$NEW" ]] || return 0
+  local new=$(code_hash "$NEW") old=$(code_hash "$APP")
+  if [[ $new != $old ]]; then
+    rm -rf "$APP"
+    mv "$NEW" "$APP"
+    old=${old:-$(cat "$STATE/watching" 2>/dev/null || true)}
+    if [[ -n $old && $new != $old ]]; then
+      date '+%F %T' > "$STATE/rebuilt"
+      osascript -e 'display notification "The recorder was rebuilt. If macOS asks again for the microphone or system audio, allow both, or meetings are not recorded." with title "Granola Estonian transcripts"' >/dev/null 2>&1 || true
+    fi
+  fi
+  rm -rf "$NEW"
+  capture_source > "$STATE/capture"
+}
+
+sync() { (cd "$ROOT/processor" && uv sync -q --frozen); }  # frozen: never edit uv.lock, which would block updates
+
+record_version() { git -C "$ROOT" rev-parse HEAD > "$STATE/applied" 2>/dev/null || rm -f "$STATE/applied"; }
+
+build() {
+  folders
+  compile
+  replace_app
+  sync
+}
+
+exclusive() { # wait for a running update, and keep the next one out until this script exits
+  folders
+  : >> "$STATE/lock"
+  zsystem flock -t 0 "$STATE/lock" 2>/dev/null && return
+  echo "waiting for a running update to finish"
+  zsystem flock "$STATE/lock"
+}
+
+# The last step of update.sh, in the new version. Exit status 75: a recording started, 76: an agent
+# did not restart; both are finished by the next run. Anything else: update.sh goes back.
+apply() {
+  folders
+  compile
+  sync
+  local recordings=("$DATA"/queue/*.recording(N))
+  (( $#recordings == 0 )) || exit 75
+  replace_app
+  refresh || exit 76
+  record_version
 }
 
 agent() { # label, process type, extra plist xml, program args...
@@ -55,7 +114,7 @@ $(print -n -- $args)  </array>
   <dict><key>PATH</key><string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string></dict>
 $extra
 </dict>
-</plist>" > "$AGENTS/$label.plist"
+</plist>" > "$STATE/$label.plist"
 }
 
 unload() { # bootout is asynchronous: wait until launchd has really let go
@@ -63,8 +122,27 @@ unload() { # bootout is asynchronous: wait until launchd has really let go
   for _ in {1..50}; do launchctl print "gui/$UID/$1" >/dev/null 2>&1 || break; sleep 0.2; done
 }
 
-enable() {
-  mkdir -p "$AGENTS"
+loaded() { launchctl print "gui/$UID/$1" >/dev/null 2>&1; }
+
+load() { # (re)start an agent from the plist agent() wrote
+  unload $1
+  cp "$STATE/$1.plist" "$AGENTS/$1.plist" || return 1
+  for _ in {1..5}; do
+    if launchctl bootstrap "gui/$UID" "$AGENTS/$1.plist"; then
+      [[ $1 != $WATCH ]] || code_hash "$APP" > "$STATE/watching"
+      return 0
+    fi
+    sleep 1
+  done
+  return 1
+}
+
+current() { # is the agent running what is installed?
+  loaded $1 && cmp -s "$STATE/$1.plist" "$AGENTS/$1.plist" || return 1
+  [[ $1 != $WATCH || "$(cat "$STATE/watching" 2>/dev/null)" == "$(code_hash "$APP")" ]]
+}
+
+write_agents() {
   # Interactive: at background priority a busy Mac starves the watcher, so it starts recording
   # late and keeps the microphone open after Granola lets go.
   agent $WATCH Interactive "  <key>RunAtLoad</key><true/>
@@ -75,34 +153,96 @@ enable() {
   agent $DRAIN Background "  <key>StartInterval</key><integer>1800</integer>
   <key>RunAtLoad</key><true/>" \
     "$PROCESSOR" drain
-  for label in $WATCH $DRAIN; do
-    unload $label
-    launchctl bootstrap "gui/$UID" "$AGENTS/$label.plist"
+  # AbandonProcessGroup: lets the helper in refresh() outlive the agent it reloads.
+  agent $UPDATE Standard "  <key>StartInterval</key><integer>900</integer>
+  <key>RunAtLoad</key><true/>
+  <key>AbandonProcessGroup</key><true/>" \
+    /bin/zsh -f "$ROOT/update.sh"
+}
+
+agents() { # the agents that should be running
+  print -l $WATCH $DRAIN
+  [[ -f "$STATE/updates-off" ]] || print $UPDATE
+}
+
+enable() {
+  mkdir -p "$AGENTS"
+  write_agents
+  for label in $(agents); do load $label; done
+  echo "enabled: ${(f)$(agents)}"
+}
+
+refresh() { # restart only the agents that changed
+  [[ -f "$AGENTS/$WATCH.plist" ]] || return 0  # disabled
+  write_agents
+  local label
+  for label in $(agents); do
+    if current $label; then continue; fi
+    if [[ $label == $UPDATE && ${XPC_SERVICE_NAME:-} == $UPDATE ]]; then
+      # Stopping the agent this runs in would end the update half-way: do it once update.sh is done.
+      ( while kill -0 $PPID 2>/dev/null; do sleep 0.2; done
+        if [[ -f "$AGENTS/$UPDATE.plist" ]]; then load $UPDATE; fi ) &!  # not turned off meanwhile
+    else
+      load $label || return 1
+    fi
   done
-  echo "enabled: $WATCH, $DRAIN"
+}
+
+updates() {
+  case $1 in
+    off)
+      touch "$STATE/updates-off"
+      unload $UPDATE
+      rm -f "$AGENTS/$UPDATE.plist" ;;
+    on)
+      rm -f "$STATE/updates-off"
+      refresh ;;
+    *) usage ;;
+  esac
+  status
+}
+
+status() {
+  local applied=$(cat "$STATE/applied" 2>/dev/null) log="$DATA/logs/$UPDATE.log"
+  echo "installed version: $(git -C "$ROOT" log -1 --format='%h (%cs) %s' "${applied:-none}" -- 2>/dev/null || echo unknown)"
+  echo "last update:       $(grep ' updated ' "$log" 2>/dev/null | tail -1)"
+  echo "last check:        ${(j:, :)${(f)$(cat "$STATE/result" 2>/dev/null)}}"
+  if loaded $UPDATE; then echo "automatic updates: on"; else echo "automatic updates: off"; fi
+  if [[ -f "$STATE/rebuilt" ]]; then
+    echo "recorder rebuilt:  $(<"$STATE/rebuilt"). If macOS asks for the microphone or system audio again, allow both."
+  fi
 }
 
 disable() {
-  for label in $WATCH $DRAIN; do unload $label; done
+  for label in $WATCH $DRAIN $UPDATE; do
+    unload $label
+    rm -f "$AGENTS/$label.plist"  # launchd loads whatever is in this folder at the next login
+  done
   echo "disabled (files kept; ./install.sh to re-enable)"
 }
 
 uninstall() {
   disable
-  rm -f "$AGENTS/$WATCH.plist" "$AGENTS/$DRAIN.plist"
-  rm -rf "$APP" "$DATA/queue" "$DATA/logs"
+  rm -rf "$APP" "$DATA/queue" "$DATA/logs" "$STATE"
   for account in tokens client expires_at; do
     security delete-generic-password -s granola-et-mcp -a $account >/dev/null 2>&1 || true
   done
   echo "uninstalled. Models remain in $DATA/models (about 3.2 GB); delete that folder to free the space."
 }
 
+usage() { echo "usage: $0 [install|models|build|enable|status|update|updates on|updates off|disable|uninstall]"; exit 2; }
+
+case ${1:-install} in install|build|enable|updates|disable|uninstall) exclusive ;; esac
 case ${1:-install} in
   models) models ;;
   build) build ;;
-  install) models; build; enable ;;
+  install) models; build; enable; record_version ;;
+  apply) apply ;;
+  status) status ;;
+  update) /bin/zsh -f "$ROOT/update.sh" || true; status ;;
+  updates) updates "${2:-}" ;;
   enable) enable ;;
   disable) disable ;;
   uninstall) uninstall ;;
-  *) echo "usage: $0 [install|models|build|enable|disable|uninstall]"; exit 2 ;;
+  *) usage ;;
 esac
