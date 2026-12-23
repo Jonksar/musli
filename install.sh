@@ -151,14 +151,15 @@ current() { # is the agent running what is installed?
 }
 
 write_agents() {
-  # Interactive: at background priority a busy Mac starves the watcher, so it starts recording
-  # late and keeps the microphone open after Granola lets go.
+  # Interactive is normal priority, and the programs an agent starts inherit it. At background priority a busy
+  # Mac starves both: the watcher starts recording late and keeps the microphone open after Granola lets go,
+  # and transcription can stall. Standard agents run below ordinary programs, so a busy Mac holds them up too.
   agent $WATCH Interactive "  <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
   <key>AbandonProcessGroup</key><true/>
   <key>ThrottleInterval</key><integer>10</integer>" \
     "$APP/Contents/MacOS/granola-et-capture" watch --on-finish "$PROCESSOR" --on-start "$PROCESSOR"
-  agent $DRAIN Background "  <key>StartInterval</key><integer>1800</integer>
+  agent $DRAIN Interactive "  <key>StartInterval</key><integer>1800</integer>
   <key>RunAtLoad</key><true/>" \
     "$PROCESSOR" drain
   # AbandonProcessGroup: lets the helper in refresh() outlive the agent it reloads.

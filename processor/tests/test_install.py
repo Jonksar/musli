@@ -33,5 +33,6 @@ def test_capture_agent_is_not_throttled(agents):
     assert agents["com.granola-et.capture"]["ProcessType"] == "Interactive"
 
 
-def test_drain_agent_stays_in_background(agents):
-    assert agents["com.granola-et.drain"]["ProcessType"] == "Background"
+def test_drain_agent_is_not_throttled(agents):
+    # whisper-cli inherits the agent's priority, and at background priority it can stall on a busy Mac.
+    assert agents["com.granola-et.drain"]["ProcessType"] == "Interactive"

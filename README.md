@@ -74,7 +74,7 @@ In English: thanks for coming, three topics today, starting with the budget. Mar
 - **A separate note, not a replacement.** Granola's API can add notes but not edit its own transcripts, so its original note and summary stay as they were. Granola writes a summary for the new note too.
 - **Named after the original.** The new note takes the title Granola's note has when the first text is sent, plus "(Estonian transcript)". If müsli can't tell which note is the original, it uses "Estonian meeting" and the start time.
 - **Two speaker labels.** Lines are labelled "Microphone" (you and anyone in the room) and "System audio" (everyone on the call). It does not guess names.
-- **Live, a little behind.** müsli needs about a minute of speech to identify the language. In the simulation, which ran at normal priority, the first text reached Granola about two minutes into the meeting, and more followed roughly every half minute. After Granola stops, müsli waits two minutes in case recording resumes, then closes the note. An installed müsli transcribes at background priority to keep calls smooth, so on a busy Mac the text can fall far behind.
+- **Live, a little behind.** müsli needs about a minute of speech to identify the language. In the simulation, the first text reached Granola about two minutes into the meeting, and more followed roughly every half minute. After Granola stops, müsli waits two minutes in case recording resumes, then closes the note.
 - **Numbers as words.** The Estonian model writes "kaksteist tuhat viissada eurot" rather than "12 500 eurot".
 - **Estonian only.** If the meeting is in another language, or has under a minute of speech, no note is created.
 
