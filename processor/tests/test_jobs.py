@@ -1,4 +1,5 @@
 import json
+import os
 import time
 import wave
 from datetime import datetime, timedelta, timezone
@@ -142,6 +143,32 @@ def test_expired_jobs_are_removed(queue):
     (job / "meta.json").write_text(json.dumps({"started_at": "2026-11-01T10:00:00+00:00"}))
     assert jobs.expire(job)
     assert not job.exists()
+
+
+@pytest.mark.parametrize("meta", ['{"id": "20261101-100000", "finalized_reason": "recovered-after-crash"}', '{"started_at": null}',
+                                  '{"started_at": "2026-11-01T10:00:00"}', "not json"])
+def test_a_recovered_recording_expires_by_its_folder_name(queue, meta):
+    job = make_job(queue, name="20261101-100000")
+    (job / "meta.json").write_text(meta)
+    jobs.write_json(job / "state.json", {"status": "pending", "attempts": 9})  # each attempt touches the folder
+    assert jobs.expire(job)
+    assert not job.exists()
+
+
+def test_a_recent_recovered_recording_is_kept(queue):
+    job = make_job(queue, name=f"{datetime.now() - timedelta(days=6):%Y%m%d-%H%M%S}")
+    (job / "meta.json").write_text("{}")
+    assert not jobs.expire(job)
+    assert job.exists()
+
+
+def test_a_folder_without_a_time_in_its_name_expires_by_its_age_on_disk(queue):
+    job = make_job(queue, name="notes")
+    (job / "meta.json").unlink()
+    assert not jobs.expire(job)
+    old = time.time() - 8 * 86400
+    os.utime(job, (old, old))
+    assert jobs.expire(job)
 
 
 def test_granola_matching_its_own_recording_is_not_success(monkeypatch):

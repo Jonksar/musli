@@ -269,13 +269,20 @@ def jobs() -> list[Path]:
     return sorted(p for p in config.QUEUE.iterdir() if p.is_dir() and not p.name.endswith(".recording"))
 
 
-def expire(job: Path) -> bool:
-    age = _now() - datetime.fromtimestamp(job.stat().st_mtime, timezone.utc)
-    meta = read_json(job / "meta.json")
+def _recorded_at(job: Path) -> datetime:
+    """When the recording started. One recovered after a crash has no started_at, only its folder name."""
     try:
-        age = _now() - datetime.fromisoformat(meta["started_at"])
-    except (KeyError, ValueError):
+        return datetime.fromisoformat(read_json(job / "meta.json")["started_at"]).astimezone()
+    except (KeyError, TypeError, ValueError):
         pass
+    try:
+        return job_started(job)
+    except ValueError:  # last resort: every attempt rewrites state.json, which makes the folder look new
+        return datetime.fromtimestamp(job.stat().st_mtime, timezone.utc)
+
+
+def expire(job: Path) -> bool:
+    age = _now() - _recorded_at(job)
     if age > timedelta(days=config.JOB_TTL_DAYS):
         shutil.rmtree(job, ignore_errors=True)
         log.warning("%s: expired after %d days without import, removed", job.name, age.days)
