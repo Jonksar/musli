@@ -1,5 +1,5 @@
 // granola-et-capture: records microphone + system audio while Granola is recording.
-// Build: see ../install.sh. Objective-C because the installed Swift toolchain rejects the SDK.
+// Build: see build.sh. Objective-C because the installed Swift toolchain rejects the SDK.
 #import <AVFoundation/AVFoundation.h>
 #import <CoreAudio/AudioHardwareTapping.h>
 #import <CoreAudio/CATapDescription.h>

@@ -1,4 +1,5 @@
 import json
+import time
 import wave
 
 import numpy as np
@@ -60,7 +61,17 @@ def estonian(monkeypatch):
     monkeypatch.setattr(granola, "find_title", lambda s, e: "Projekti ülevaade")
 
 
-def test_estonian_job_imports_once_and_leaves_nothing_behind(queue, estonian, monkeypatch):
+@pytest.fixture
+def central_european_time(monkeypatch):
+    """Job folders are named in local time, so the expected UTC offset depends on the zone."""
+    with monkeypatch.context() as m:
+        m.setenv("TZ", "Europe/Berlin")
+        time.tzset()
+        yield
+    time.tzset()
+
+
+def test_estonian_job_imports_once_and_leaves_nothing_behind(queue, estonian, monkeypatch, central_european_time):
     fake = FakeGranola()
     monkeypatch.setattr(granola, "import_part", fake.import_part)
     job = make_job(queue)

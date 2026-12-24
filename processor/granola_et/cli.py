@@ -4,10 +4,18 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 
 from . import config, granola, jobs
+
+
+def run_in_background() -> None:
+    """Give this process and the whisper-cli it starts macOS background priority, so calls stay smooth."""
+    if sys.platform == "darwin":
+        prio_darwin_process, prio_darwin_bg = 4, 0x1000  # <sys/resource.h>; not in the os module
+        os.setpriority(prio_darwin_process, 0, prio_darwin_bg)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -44,6 +52,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "login":
         granola.login()
         print("Signed in to Granola.")
+        run_in_background()
         with jobs.queue_lock():
             print(json.dumps(jobs.drain(), indent=2))
         return 0
@@ -52,6 +61,7 @@ def main(argv: list[str] | None = None) -> int:
             state = jobs.read_json(job / "state.json")
             print(job.name, state.get("status", "pending"), state.get("status_detail", ""), state.get("last_error", ""))
         return 0
+    run_in_background()
     if args.cmd == "live":
         from . import live
         print(live.run(args.job))
