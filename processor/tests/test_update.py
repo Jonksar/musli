@@ -48,7 +48,7 @@ chmod +x .venv/bin/granola-et
     "curl": "exit 1\n",  # offline
 }
 
-
+MODELS = ("ggml-et-turbo-2604", "ggml-large-v3-turbo", "ggml-silero-v5.1.2")
 CHANGED_APP = "int main(int argc, char **argv) { return argc > 1 ? 0 : 3; }\n"  # 3: started without a command
 
 
@@ -67,7 +67,7 @@ class Mac:
         for name, body in STUBS.items():
             (stubs / name).write_text("#!/bin/sh\n" + body)
             (stubs / name).chmod(0o755)
-        for model in ("ggml-et-turbo-2604", "ggml-large-v3-turbo", "ggml-silero-v5.1.2"):
+        for model in MODELS:
             (self.data / f"models/{model}.bin").write_text("already downloaded")
         self.env = {
             "HOME": str(self.home),
@@ -418,11 +418,20 @@ def test_does_not_build_during_a_recording(mac):
     assert mac.read("uv.log") == ""
 
 
-def test_version_whose_model_cannot_be_downloaded_is_not_installed(mac):
+@pytest.mark.parametrize("model", MODELS)
+def test_version_whose_model_cannot_be_downloaded_is_not_installed(mac, model):
     old = mac.head
-    mac.replace("install.sh", "fetch ggml-silero-v5.1.2.bin", "fetch ggml-new.bin")
+    mac.replace("install.sh", f"fetch {model}.bin", "fetch ggml-new.bin")
     assert "failed" in mac.update()
     assert mac.head == old
+
+
+@pytest.mark.parametrize("model", MODELS)
+def test_install_without_a_model_is_not_recorded_as_complete(mac, model):
+    (mac.data / f"models/{model}.bin").unlink()
+    (mac.data / "state/applied").unlink()
+    assert mac.install(check=False).returncode != 0
+    assert not (mac.data / "state/applied").exists()
 
 
 def test_ignored_file_in_the_way_is_not_overwritten(mac):
@@ -517,6 +526,19 @@ def test_goes_back_completely_when_only_the_new_version_fails(mac):
     )
     assert f"back on {old[:7]}" in mac.update()
     assert mac.head == old
+
+
+def test_going_back_keeps_a_commit_made_during_the_install(mac):
+    mac.release()
+    hook = mac.home / "during-sync"
+    hook.write_text(
+        f'[ "$PWD" != "{mac.clone}/processor" ] || {{ rm "{hook}"; echo mine > mine.txt; '
+        f"git add mine.txt; git commit -q -m mine; exit 1; }}\n"
+    )
+    status = mac.update()
+    assert "failed" in status and "back on" not in status
+    assert mac.git("log", "-1", "--format=%s") == "mine"
+    assert (mac.clone / "processor/mine.txt").read_text() == "mine\n"
 
 
 @pytest.mark.parametrize(

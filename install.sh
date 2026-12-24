@@ -25,7 +25,7 @@ NEW="$STATE/new.app"
 models() {
   local dir="$DATA/models" hf=https://huggingface.co
   mkdir -p "$dir"
-  fetch() { [[ -s "$dir/$1" ]] || { echo "downloading $1"; curl -fL --progress-bar --speed-limit 1 --speed-time 60 -o "$dir/$1.part" "$2" && mv "$dir/$1.part" "$dir/$1"; }; }
+  fetch() { [[ -s "$dir/$1" ]] || { echo "downloading $1"; curl -fL --progress-bar --speed-limit 1 --speed-time 60 -o "$dir/$1.part" "$2" && mv "$dir/$1.part" "$dir/$1" || exit 1; }; }
   fetch ggml-et-turbo-2604.bin "$hf/TalTechNLP/whisper-large-v3-turbo-et-verbatim-2604/resolve/main/ggml/ggml-model.bin"
   fetch ggml-large-v3-turbo.bin "$hf/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo.bin"
   fetch ggml-silero-v5.1.2.bin "$hf/ggml-org/whisper-vad/resolve/main/ggml-silero-v5.1.2.bin"

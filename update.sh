@@ -92,7 +92,8 @@ main() { # one function, so all of it is in memory before the fast-forward repla
     76) finish "failed: ${target:0:7} is installed but an agent did not restart; will retry" 1 ;;
   esac
   [[ $before != $target ]] || finish "failed: could not finish installing ${target:0:7}; will retry" 1
-  if [[ "$(git_ symbolic-ref --short -q HEAD)" == main ]] && git_ reset -q --keep $before && (cd "$ROOT/processor" && uv sync -q --frozen); then
+  if [[ "$(git_ symbolic-ref --short -q HEAD)" == main && "$(git_ rev-parse HEAD)" == $target ]] &&
+    git_ reset -q --keep $before && (cd "$ROOT/processor" && uv sync -q --frozen); then
     finish "failed: could not install ${target:0:7}; back on ${before:0:7}, will retry" 1
   fi
   finish "failed: could not install ${target:0:7} or fully restore ${before:0:7}; will retry" 1
