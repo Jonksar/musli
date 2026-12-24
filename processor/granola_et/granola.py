@@ -22,10 +22,23 @@ from . import config
 
 CALLBACK_PORT = 47219
 REDIRECT_URI = f"http://localhost:{CALLBACK_PORT}/callback"
+EXPIRED = "import has expired"  # in Granola's answer to a part that comes too late
 
 
 class NeedsLogin(RuntimeError):
     pass
+
+
+class NotSent(RuntimeError):
+    """The session with Granola could not be set up, so the call was never made."""
+
+
+class ImportRefused(RuntimeError):
+    """Granola answered that it did not take this call, so the call created no note."""
+
+
+class ImportExpired(ImportRefused):
+    """Granola takes the parts of one import only within 24 hours of the first."""
 
 
 class KeychainStorage(TokenStorage):
@@ -133,15 +146,24 @@ def _provider(interactive: bool) -> OAuthClientProvider:
 
 
 async def _call(tool: str, args: dict, interactive: bool = False) -> str:
-    async with create_mcp_http_client(auth=_provider(interactive)) as http:
-        async with streamable_http_client(config.GRANOLA_MCP, http_client=http) as streams:
-            read, write = streams[0], streams[1]
-            async with ClientSession(read, write) as session:
-                await session.initialize()
-                result = await session.call_tool(tool, args, read_timeout_seconds=300)
+    calling = False
+    try:
+        async with create_mcp_http_client(auth=_provider(interactive)) as http:
+            async with streamable_http_client(config.GRANOLA_MCP, http_client=http) as streams:
+                read, write = streams[0], streams[1]
+                async with ClientSession(read, write) as session:
+                    await session.initialize()
+                    calling = True
+                    result = await session.call_tool(tool, args, read_timeout_seconds=300)
+    except Exception as exc:
+        causes = list(_leaves(exc))
+        if calling or any(isinstance(cause, NeedsLogin) for cause in causes):
+            raise
+        raise NotSent("; ".join(f"{type(cause).__name__}: {cause}" for cause in causes)) from exc
     text = "\n".join(getattr(c, "text", "") for c in getattr(result, "content", []) or [])
-    if getattr(result, "isError", False):
-        raise RuntimeError(f"{tool} failed: {text[:500]}")
+    if result.is_error:
+        failure = ImportExpired if EXPIRED in text else RuntimeError
+        raise failure(f"{tool} failed: {text[:500]}")
     return text
 
 
@@ -191,9 +213,13 @@ def import_part(args: dict) -> dict:
     except json.JSONDecodeError:
         data = None
     if not isinstance(data, dict) or not data.get("outcome"):
-        raise RuntimeError(f"import refused: {text[:300]}")
+        if EXPIRED in text:
+            raise ImportExpired(f"import refused: {text[:300]}")
+        if data is None and text.strip():
+            raise ImportRefused(f"import refused: {text[:300]}")
+        raise RuntimeError(f"import answered without an outcome: {text[:300]}")
     outcome = str(data["outcome"])
     if outcome.startswith("existing") or "duplicate" in outcome or "reject" in outcome:
         # e.g. existing_meeting: Granola matched the recording it made itself and created nothing
-        raise RuntimeError(f"import not created ({outcome}): {text[:300]}")
+        raise ImportRefused(f"import not created ({outcome}): {text[:300]}")
     return data

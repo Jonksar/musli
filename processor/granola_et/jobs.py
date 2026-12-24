@@ -1,7 +1,7 @@
 """Queue jobs written by the capture tool: identify language, transcribe, import, clean up.
 
 A job is <queue>/<id>/ with mic.wav, system.wav, meta.json. Progress lives in state.json so a
-restart resumes where it stopped; Granola's `source` id makes a repeated import a no-op.
+restart resumes where it stopped.
 """
 
 from __future__ import annotations
@@ -126,9 +126,43 @@ def send_lines(job: Path, state: dict, final: bool) -> None:
 
     Not final (live): lines sharing the newest timestamp are held back, because Granola refuses a part
     that starts at the same second the previous part ended. Final: everything goes, and the last part
-    carries meeting_ended_at. Progress is saved after every part, and Granola ignores a resent part,
-    so a crash at any point resumes cleanly.
+    carries meeting_ended_at. Progress is saved after every part, and Granola ignores a resent later
+    part. A resent first part makes another note. An import that expired starts over as a new note, at most
+    once in 24 hours: an earlier refusal is something else, and a new note whose first part was never
+    confirmed may exist all the same. A first part that certainly created nothing does not count.
     """
+    try:
+        if state.get("restarted_at") and state["parts_sent"] == 0:
+            raise granola.ImportExpired("the first part of the new note was not confirmed")
+        _send_parts(job, state, final)
+    except granola.ImportExpired:
+        restarted = state.get("restarted_at")
+        if restarted and _now() - datetime.fromisoformat(restarted) < timedelta(hours=24):
+            raise
+        before = dict(state)
+        _restart_import(job, state)
+        try:
+            _send_parts(job, state, final)
+        except (granola.NeedsLogin, granola.NotSent, granola.ImportRefused):
+            if state["parts_sent"] == 0:
+                state.clear()
+                state.update(before)
+                write_json(job / "state.json", state)
+            raise
+
+
+def _restart_import(job: Path, state: dict) -> None:
+    """Queue the whole transcript for a new note. The unfinished one stays: Granola has no call to delete it."""
+    log.warning("%s: the import expired after %d part(s); starting a new note", job.name, state["parts_sent"])
+    restarted = {
+        **state, "pending": state.get("sent", []) + state["pending"], "sent": [],
+        "parts_sent": 0, "upload_id": None, "restarted_at": _now().isoformat(),
+    }
+    write_json(job / "state.json", restarted)
+    state.update(restarted)
+
+
+def _send_parts(job: Path, state: dict, final: bool) -> None:
     pending: list[str] = state.get("pending", [])
     keep = 0
     if not final and pending:
@@ -169,7 +203,9 @@ def send_lines(job: Path, state: dict, final: bool) -> None:
                 log.info("%s: live note started %s", job.name, state["note_url"])
         state["outcome"] = result.get("outcome", state.get("outcome"))
         state["parts_sent"] = state.get("parts_sent", 0) + 1
-        state["pending"] = state["pending"][len(part.split("\n")):]
+        count = len(part.split("\n"))
+        state["sent"] = state.get("sent", []) + state["pending"][:count]
+        state["pending"] = state["pending"][count:]
         write_json(job / "state.json", state)
     if final:
         state["status"] = "imported"
@@ -245,13 +281,20 @@ def jobs() -> list[Path]:
     return sorted(p for p in config.QUEUE.iterdir() if p.is_dir() and not p.name.endswith(".recording"))
 
 
-def expire(job: Path) -> bool:
-    age = _now() - datetime.fromtimestamp(job.stat().st_mtime, timezone.utc)
-    meta = read_json(job / "meta.json")
+def _recorded_at(job: Path) -> datetime:
+    """When the recording started. One recovered after a crash has no started_at, only its folder name."""
     try:
-        age = _now() - datetime.fromisoformat(meta["started_at"])
+        return datetime.fromisoformat(read_json(job / "meta.json")["started_at"])
     except (KeyError, ValueError):
         pass
+    try:
+        return job_started(job)
+    except ValueError:  # last resort: every attempt rewrites state.json, which makes the folder look new
+        return datetime.fromtimestamp(job.stat().st_mtime, timezone.utc)
+
+
+def expire(job: Path) -> bool:
+    age = _now() - _recorded_at(job)
     if age > timedelta(days=config.JOB_TTL_DAYS):
         shutil.rmtree(job, ignore_errors=True)
         log.warning("%s: expired after %d days without import, removed", job.name, age.days)

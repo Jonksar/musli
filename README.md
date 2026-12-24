@@ -38,7 +38,7 @@ The first time Granola records, macOS asks whether "Granola Estonian Transcripts
 
 To check the Granola connection without a meeting, `processor/.venv/bin/granola-et selftest` imports a note titled "granola-et TEST - safe to delete".
 
-**Recording and privacy.** Get participants' consent where required before recording. müsli treats Granola using the microphone as the sign that Granola is recording; Granola has no official API for that. The call-audio capture also picks up other apps playing sound, and recording starts before the language is known. Audio stays on your Mac and is deleted once the meeting is fully processed or found not to be Estonian. Only Estonian transcript text goes to Granola. If transcription or the import keeps failing, müsli retries for up to seven days, then deletes everything it still holds for that meeting, both audio and text. You then have no müsli note, or a partial one if some text had already reached Granola. The exception is a recording cut short by a crash or power loss: if it keeps failing, müsli can hold its audio and text past seven days, until it succeeds or you run `./install.sh uninstall`. To stop it, see [Commands](#commands).
+**Recording and privacy.** Get participants' consent where required before recording. müsli treats Granola using the microphone as the sign that Granola is recording; Granola has no official API for that. The call-audio capture also picks up other apps playing sound, and recording starts before the language is known. Audio stays on your Mac and is deleted once the meeting is fully processed or found not to be Estonian. Only Estonian transcript text goes to Granola. If transcription or the import keeps failing, müsli retries for up to seven days, then deletes everything it still holds for that meeting, both audio and text. You then have no müsli note, or a partial one if some text had already reached Granola. To stop it, see [Commands](#commands).
 
 ## Updates
 
@@ -74,9 +74,10 @@ In English: thanks for coming, three topics today, starting with the budget. Mar
 - **A separate note, not a replacement.** Granola's API can add notes but not edit its own transcripts, so its original note and summary stay as they were. Granola writes a summary for the new note too.
 - **Named after the original.** The new note takes the title Granola's note has when the first text is sent, plus "(Estonian transcript)". If müsli can't tell which note is the original, it uses "Estonian meeting" and the start time.
 - **Two speaker labels.** Lines are labelled "Microphone" (you and anyone in the room) and "System audio" (everyone on the call). It does not guess names.
-- **Live, a little behind.** müsli needs about a minute of speech to identify the language. In the simulation, which ran at normal priority, the first text reached Granola about two minutes into the meeting, and more followed roughly every half minute. After Granola stops, müsli waits two minutes in case recording resumes, then closes the note. An installed müsli transcribes at background priority to keep calls smooth, so on a busy Mac the text can fall far behind.
+- **Live, a little behind.** müsli needs about a minute of speech to identify the language. In the simulation, the first text reached Granola about two minutes into the meeting, and more followed roughly every half minute. After Granola stops, müsli waits two minutes in case recording resumes, then closes the note.
 - **Numbers as words.** The Estonian model writes "kaksteist tuhat viissada eurot" rather than "12 500 eurot".
 - **Estonian only.** If the meeting is in another language, or has under a minute of speech, no note is created.
+- **An import can start over.** Granola closes an unfinished import after 24 hours. müsli then writes the transcript to a new note and leaves the unfinished one. Check that the new note starts at the beginning before you delete the old one: if the import began before you updated to this version, the new note holds only the rest.
 
 ## Accuracy
 
