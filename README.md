@@ -1,24 +1,20 @@
 # müsli
 
-müsli is an unofficial macOS companion for people who record Estonian meetings in [Granola](https://granola.ai). While Granola records, müsli transcribes the same audio on your Mac with TalTech's Estonian Whisper model and streams the text into a separate private Granola note. Granola's own note stays as it was.
+müsli gives your Estonian meetings in [Granola](https://granola.ai) a second transcript. It is an unofficial macOS companion. While Granola records, müsli transcribes the same audio on your Mac with TalTech's Estonian Whisper model and writes the text into a separate private Granola note. Granola's own note stays as it was.
 
-This is the start of the note it wrote from a simulated five-minute meeting (a synthetic Estonian voice on the microphone, recorded Estonian speakers on the call audio). The first lines appeared in Granola while the recording was still running, and all 11 parts landed in the same note:
+Here is one line of a test script, "Third, hiring. We need two new developers and one customer support specialist", as each of them wrote it down:
 
-```text
-granola-et TEST live streaming - safe to delete
+| | |
+|---|---|
+| The script | Kolmandaks värbamine. Meil on vaja kahte uut arendajat ja ühte klienditoe spetsialisti. |
+| Granola's own transcript | Kolmandaks väärpõimumine meillä on vaja kahta uutta arendajat, yhtä klientitoe spetsialisti |
+| müsli's Estonian model, whole recording at once | Kolmandaks värbamine. Meil on vaja kaht uut arendajat, meil on vaja kahte uut arendajat ja ühte klienditoe spetsialisti. |
 
-Microphone: Tere kõigile ja aitäh, et leidsite aega.
-Microphone: Täna on meil kolm teemat: eelarve, uue kodulehe ajakava ja järgmise kvartali värbamine.
-Microphone: Alustame eelarvest.
-Microphone: Eelmisel kuul kulutasime turundusele kaksteist tuhat viissada eurot, mis on umbes viisteist protsenti rohkem kui plaanisime.
-Microphone: Suurem osa sellest läks Facebooki ja Cogglei reklaamidele.
-```
+Granola slid into Finnish. The Estonian model stayed in Estonian but wrote the part about developers twice. The two heard different recordings, a person for Granola and a synthetic voice for müsli, and a synthetic voice is easier to transcribe. Read this as an example of the problem and not as a score. The scores are under [Accuracy](#accuracy).
 
-The one miss in those lines is "Cogglei", which should be "Google'i". Across the whole script, live mode got 1.7% of words wrong; see [Accuracy](#accuracy) for real-speaker numbers.
+> **Early preview.** Tested with simulated meetings in December 2026. It has not been verified on a real Estonian meeting, so don't count on it for one you need written down.
 
 [Install on your Mac](#install)
-
-> **Early preview.** Tested on one Apple Silicon Mac in December 2026. Every part has run against Granola, but live streaming has only been verified with simulated audio, not a real meeting.
 
 ## Install
 
@@ -42,7 +38,7 @@ The first time Granola records, macOS asks whether "Granola Estonian Transcripts
 
 To check the Granola connection without a meeting, `processor/.venv/bin/granola-et selftest` imports a note titled "granola-et TEST - safe to delete".
 
-**Recording and privacy.** Get participants' consent where required before recording. müsli treats Granola using the microphone as the sign that Granola is recording; Granola has no official API for that. The call-audio capture also picks up other apps playing sound, and recording starts before the language is known. Audio stays on your Mac and is deleted once it is transcribed or found not to be Estonian. Only Estonian transcript text goes to Granola. A job that keeps failing to import is kept for up to seven days, then deleted. To stop it, see [Commands](#commands).
+**Recording and privacy.** Get participants' consent where required before recording. müsli treats Granola using the microphone as the sign that Granola is recording; Granola has no official API for that. The call-audio capture also picks up other apps playing sound, and recording starts before the language is known. Audio stays on your Mac and is deleted once the meeting is fully processed or found not to be Estonian. Only Estonian transcript text goes to Granola. If transcription or the import keeps failing, müsli retries for up to seven days, then deletes everything it still holds for that meeting, both audio and text. You then have no müsli note, or a partial one if some text had already reached Granola. The exception is a recording cut short by a crash or power loss: if it keeps failing, müsli can hold its audio and text past seven days, until it succeeds or you run `./install.sh uninstall`. To stop it, see [Commands](#commands).
 
 ## Updates
 
@@ -63,9 +59,22 @@ The updater is [`update.sh`](update.sh), and it logs to `logs/com.granola-et.upd
 
 ## What you get, and what you don't
 
+This is the start of a note müsli streamed into Granola from a simulated five-minute meeting, with a synthetic voice on the microphone and recorded Estonian speakers on the call. The first lines arrived while the audio was still playing, and all 11 parts landed in the same note:
+
+```text
+Microphone: Tere kõigile ja aitäh, et leidsite aega.
+Microphone: Täna on meil kolm teemat: eelarve, uue kodulehe ajakava ja järgmise kvartali värbamine.
+Microphone: Alustame eelarvest.
+Microphone: Eelmisel kuul kulutasime turundusele kaksteist tuhat viissada eurot, mis on umbes viisteist protsenti rohkem kui plaanisime.
+Microphone: Suurem osa sellest läks Facebooki ja Cogglei reklaamidele.
+```
+
+In English: thanks for coming, three topics today, starting with the budget. Marketing cost 12,500 euros last month, about 15% over plan, and most of it went on Facebook and Google ads. The one miss in those lines is "Cogglei", which should be "Google'i".
+
 - **A separate note, not a replacement.** Granola's API can add notes but not edit its own transcripts, so its original note and summary stay as they were. Granola writes a summary for the new note too.
+- **Named after the original.** The new note takes the title Granola's note has when the first text is sent, plus "(Estonian transcript)". If müsli can't tell which note is the original, it uses "Estonian meeting" and the start time.
 - **Two speaker labels.** Lines are labelled "Microphone" (you and anyone in the room) and "System audio" (everyone on the call). It does not guess names.
-- **Live, a little behind.** Text starts arriving once there is about a minute of speech to identify the language from, then every 10–30 seconds. After Granola stops, müsli waits two minutes in case recording resumes, then closes the note.
+- **Live, a little behind.** müsli needs about a minute of speech to identify the language. In the simulation, which ran at normal priority, the first text reached Granola about two minutes into the meeting, and more followed roughly every half minute. After Granola stops, müsli waits two minutes in case recording resumes, then closes the note. An installed müsli transcribes at background priority to keep calls smooth, so on a busy Mac the text can fall far behind.
 - **Numbers as words.** The Estonian model writes "kaksteist tuhat viissada eurot" rather than "12 500 eurot".
 - **Estonian only.** If the meeting is in another language, or has under a minute of speech, no note is created.
 
@@ -78,8 +87,9 @@ Word error rate (WER) is the share of words transcribed wrongly; lower is better
 | 40 sentences by real speakers, [FLEURS](https://huggingface.co/datasets/google/fleurs) Estonian test set | **12.4%** | 18.7% |
 | One meeting script in a synthetic voice ([TartuNLP](https://neurokone.ee)), whole file | **4.3%** | 13.2% |
 | Same script, live mode in pieces | **1.7%** | not measured |
+| 16 other FLEURS sentences as the call audio in that live run | **19.7%** | not measured |
 
-None of these compares with Granola's built-in transcription on the same audio. On FLEURS, the Estonian model's character error rate was higher than multilingual Whisper's (6.9% vs 3.6%), largely because it spells out numbers where the reference uses digits. To repeat the FLEURS run, download `data/et_ee/test.tsv` and `data/et_ee/audio/test.tar.gz` from FLEURS, unpack the audio next to the TSV, and run `uv run --project processor python processor/tools/benchmark.py /path/to/et_ee 40`.
+The FLEURS rows are the better guide to real voices, and even those are people reading aloud, not talking over each other. Nothing here compares müsli with Granola's built-in transcription on the same audio. The closest there is: one person read the meeting script aloud into Granola, and Granola's transcript had a WER of 32.9%, part of that from writing numbers as digits. On the 40 FLEURS sentences, the Estonian model's character error rate was higher than multilingual Whisper's (6.9% vs 3.6%), largely because it spells out numbers where the reference uses digits. To repeat the FLEURS run, download `data/et_ee/test.tsv` and `data/et_ee/audio/test.tar.gz` from FLEURS, unpack the audio next to the TSV, and run `uv run --project processor python processor/tools/benchmark.py /path/to/et_ee 40`.
 
 ## How it works
 
