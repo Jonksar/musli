@@ -215,6 +215,7 @@ class ExpiringGranola:
         self.fail_after = None  # drop the connection after this many accepted parts
         self.lose_response_to = None  # accept the first part of this upload, but drop the connection
         self.omit_upload_id_of = None  # accept the first part of this upload, but answer without its id
+        self.refuse_new = None  # answer a first part with this, creating nothing
 
     def call(self, tool, args, interactive=False):
         assert tool == "create_meeting_note_from_transcript"
@@ -225,6 +226,10 @@ class ExpiringGranola:
         if upload in self.expired:
             return self.REFUSAL
         if upload is None:
+            if isinstance(self.refuse_new, Exception):
+                raise self.refuse_new
+            if self.refuse_new is not None:
+                return self.refuse_new
             assert args["title"] and args["meeting_started_at"] and args["allow_duplicate"] is True
             upload = f"up_{len(self.notes) + 1}"
             self.notes[upload] = []
@@ -305,6 +310,45 @@ def test_an_unconfirmed_new_note_is_not_sent_again_the_same_day(queue, expiring,
     monkeypatch.setattr(jobs, "_now", lambda: start + timedelta(hours=50))
     assert jobs.process(job, force=True) == "imported"
     assert expiring.notes["up_4"] == LONG
+
+
+NOTHING_CREATED = [granola.NeedsLogin("sign in"), "Too many requests, try again later.", '{"outcome": "existing_meeting"}']
+
+
+@pytest.mark.parametrize("answer", NOTHING_CREATED)
+def test_a_new_note_that_was_not_created_is_tried_again_without_waiting_a_day(queue, expiring, answer):
+    job = interrupted_job(queue, expiring)
+    expiring.refuse_new = answer
+    for _ in range(2):
+        assert jobs.process(job, force=True) in ("failed", "needs-login")
+    assert set(expiring.notes) == {"up_1"}
+    expiring.refuse_new = None
+    assert jobs.process(job, force=True) == "imported"
+    assert expiring.notes["up_2"] == LONG
+
+
+@pytest.mark.parametrize("answer", NOTHING_CREATED)
+def test_a_refused_retry_of_an_unconfirmed_note_does_not_wait_another_day(queue, expiring, monkeypatch, answer):
+    job = interrupted_job(queue, expiring)
+    expiring.lose_response_to = "up_2"
+    assert jobs.process(job, force=True) == "failed"
+    tomorrow = datetime.now(timezone.utc) + timedelta(hours=25)
+    monkeypatch.setattr(jobs, "_now", lambda: tomorrow)
+    expiring.refuse_new = answer
+    assert jobs.process(job, force=True) in ("failed", "needs-login")
+    expiring.refuse_new = None
+    assert jobs.process(job, force=True) == "imported"
+    assert expiring.notes["up_3"] == LONG
+
+
+@pytest.mark.parametrize("answer", ["", "{}"])
+def test_an_answer_that_says_nothing_about_the_new_note_waits_a_day(queue, expiring, answer):
+    job = interrupted_job(queue, expiring)
+    expiring.refuse_new = answer
+    assert jobs.process(job, force=True) == "failed"
+    expiring.refuse_new = None
+    assert jobs.process(job, force=True) == "failed"
+    assert set(expiring.notes) == {"up_1"}
 
 
 def test_a_folder_renamed_during_the_restart_does_not_delay_the_new_note(queue, expiring):

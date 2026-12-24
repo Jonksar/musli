@@ -129,7 +129,7 @@ def send_lines(job: Path, state: dict, final: bool) -> None:
     carries meeting_ended_at. Progress is saved after every part, and Granola ignores a resent later
     part. A resent first part makes another note. An import that expired starts over as a new note, at most
     once in 24 hours: an earlier refusal is something else, and a new note whose first part was never
-    confirmed may exist all the same.
+    confirmed may exist all the same. A first part that certainly created nothing does not count.
     """
     try:
         if state.get("restarted_at") and state["parts_sent"] == 0:
@@ -139,8 +139,16 @@ def send_lines(job: Path, state: dict, final: bool) -> None:
         restarted = state.get("restarted_at")
         if restarted and _now() - datetime.fromisoformat(restarted) < timedelta(hours=24):
             raise
+        before = dict(state)
         _restart_import(job, state)
-        _send_parts(job, state, final)
+        try:
+            _send_parts(job, state, final)
+        except (granola.NeedsLogin, granola.ImportRefused):
+            if state["parts_sent"] == 0:
+                state.clear()
+                state.update(before)
+                write_json(job / "state.json", state)
+            raise
 
 
 def _restart_import(job: Path, state: dict) -> None:

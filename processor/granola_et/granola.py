@@ -28,7 +28,11 @@ class NeedsLogin(RuntimeError):
     pass
 
 
-class ImportExpired(RuntimeError):
+class ImportRefused(RuntimeError):
+    """Granola answered that it did not take this call, so the call created no note."""
+
+
+class ImportExpired(ImportRefused):
     """Granola takes the parts of one import only within 24 hours of the first."""
 
 
@@ -195,10 +199,13 @@ def import_part(args: dict) -> dict:
     except json.JSONDecodeError:
         data = None
     if not isinstance(data, dict) or not data.get("outcome"):
-        refusal = ImportExpired if "import has expired" in text else RuntimeError
-        raise refusal(f"import refused: {text[:300]}")
+        if "import has expired" in text:
+            raise ImportExpired(f"import refused: {text[:300]}")
+        if data is None and text.strip():
+            raise ImportRefused(f"import refused: {text[:300]}")
+        raise RuntimeError(f"import answered without an outcome: {text[:300]}")
     outcome = str(data["outcome"])
     if outcome.startswith("existing") or "duplicate" in outcome or "reject" in outcome:
         # e.g. existing_meeting: Granola matched the recording it made itself and created nothing
-        raise RuntimeError(f"import not created ({outcome}): {text[:300]}")
+        raise ImportRefused(f"import not created ({outcome}): {text[:300]}")
     return data
