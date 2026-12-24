@@ -22,6 +22,7 @@ from . import config
 
 CALLBACK_PORT = 47219
 REDIRECT_URI = f"http://localhost:{CALLBACK_PORT}/callback"
+EXPIRED = "import has expired"  # in Granola's answer to a part that comes too late
 
 
 class NeedsLogin(RuntimeError):
@@ -148,8 +149,9 @@ async def _call(tool: str, args: dict, interactive: bool = False) -> str:
                 await session.initialize()
                 result = await session.call_tool(tool, args, read_timeout_seconds=300)
     text = "\n".join(getattr(c, "text", "") for c in getattr(result, "content", []) or [])
-    if getattr(result, "isError", False):
-        raise RuntimeError(f"{tool} failed: {text[:500]}")
+    if result.is_error:
+        failure = ImportExpired if EXPIRED in text else RuntimeError
+        raise failure(f"{tool} failed: {text[:500]}")
     return text
 
 
@@ -199,7 +201,7 @@ def import_part(args: dict) -> dict:
     except json.JSONDecodeError:
         data = None
     if not isinstance(data, dict) or not data.get("outcome"):
-        if "import has expired" in text:
+        if EXPIRED in text:
             raise ImportExpired(f"import refused: {text[:300]}")
         if data is None and text.strip():
             raise ImportRefused(f"import refused: {text[:300]}")

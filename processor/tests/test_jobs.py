@@ -1,3 +1,4 @@
+import contextlib
 import json
 import os
 import time
@@ -6,6 +7,7 @@ from datetime import datetime, timedelta, timezone
 
 import numpy as np
 import pytest
+from mcp import types
 
 from granola_et import asr, config, granola, jobs
 from granola_et.asr import LanguageVerdict
@@ -215,6 +217,7 @@ class ExpiringGranola:
         self.fail_after = None  # drop the connection after this many accepted parts
         self.lose_response_to = None  # accept the first part of this upload, but drop the connection
         self.omit_upload_id_of = None  # accept the first part of this upload, but answer without its id
+        self.break_after = None  # accept the first part of this upload, but answer with a server error
         self.refuse_new = None  # answer a first part with this, creating nothing
 
     def call(self, tool, args, interactive=False):
@@ -238,6 +241,8 @@ class ExpiringGranola:
             self.fail_after -= 1
         if upload == self.lose_response_to:
             raise ConnectionError("connection dropped")
+        if upload == self.break_after:
+            return "Internal error"
         if upload == self.omit_upload_id_of:
             return json.dumps({"outcome": "created"})
         return json.dumps({"outcome": "created", "upload_id": upload, "url": f"https://notes.granola.ai/d/{upload}"})
@@ -349,6 +354,50 @@ def test_an_answer_that_says_nothing_about_the_new_note_waits_a_day(queue, expir
     expiring.refuse_new = None
     assert jobs.process(job, force=True) == "failed"
     assert set(expiring.notes) == {"up_1"}
+
+
+@pytest.fixture
+def flagging(monkeypatch):
+    """ExpiringGranola behind the MCP session, with every answer that is not JSON flagged as a tool error."""
+    fake = ExpiringGranola()
+
+    class Session:
+        def __init__(self, read, write):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            pass
+
+        async def initialize(self):
+            pass
+
+        async def call_tool(self, tool, args, read_timeout_seconds):
+            text = fake.call(tool, args)
+            return types.CallToolResult(content=[types.TextContent(type="text", text=text)], is_error=not text.startswith("{"))
+
+    monkeypatch.setattr(granola, "_provider", lambda interactive: None)
+    monkeypatch.setattr(granola, "create_mcp_http_client", lambda auth: contextlib.nullcontext())
+    monkeypatch.setattr(granola, "streamable_http_client", lambda url, http_client: contextlib.nullcontext((None, None)))
+    monkeypatch.setattr(granola, "ClientSession", Session)
+    monkeypatch.setattr(granola, "find_title", lambda s, e: None)
+    return fake
+
+
+def test_an_expiry_flagged_as_a_tool_error_starts_a_new_note(queue, flagging):
+    job = interrupted_job(queue, flagging)
+    assert jobs.process(job, force=True) == "imported"
+    assert flagging.notes["up_2"] == LONG
+
+
+def test_a_tool_error_after_the_new_note_was_made_does_not_make_another(queue, flagging):
+    job = interrupted_job(queue, flagging)
+    flagging.break_after = "up_2"
+    for _ in range(3):
+        assert jobs.process(job, force=True) == "failed"
+    assert set(flagging.notes) == {"up_1", "up_2"}
 
 
 def test_a_folder_renamed_during_the_restart_does_not_delay_the_new_note(queue, expiring):
