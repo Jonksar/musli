@@ -29,6 +29,10 @@ class NeedsLogin(RuntimeError):
     pass
 
 
+class NotSent(RuntimeError):
+    """The session with Granola could not be set up, so the call was never made."""
+
+
 class ImportRefused(RuntimeError):
     """Granola answered that it did not take this call, so the call created no note."""
 
@@ -142,12 +146,20 @@ def _provider(interactive: bool) -> OAuthClientProvider:
 
 
 async def _call(tool: str, args: dict, interactive: bool = False) -> str:
-    async with create_mcp_http_client(auth=_provider(interactive)) as http:
-        async with streamable_http_client(config.GRANOLA_MCP, http_client=http) as streams:
-            read, write = streams[0], streams[1]
-            async with ClientSession(read, write) as session:
-                await session.initialize()
-                result = await session.call_tool(tool, args, read_timeout_seconds=300)
+    calling = False
+    try:
+        async with create_mcp_http_client(auth=_provider(interactive)) as http:
+            async with streamable_http_client(config.GRANOLA_MCP, http_client=http) as streams:
+                read, write = streams[0], streams[1]
+                async with ClientSession(read, write) as session:
+                    await session.initialize()
+                    calling = True
+                    result = await session.call_tool(tool, args, read_timeout_seconds=300)
+    except Exception as exc:
+        causes = list(_leaves(exc))
+        if calling or any(isinstance(cause, NeedsLogin) for cause in causes):
+            raise
+        raise NotSent("; ".join(f"{type(cause).__name__}: {cause}" for cause in causes)) from exc
     text = "\n".join(getattr(c, "text", "") for c in getattr(result, "content", []) or [])
     if result.is_error:
         failure = ImportExpired if EXPIRED in text else RuntimeError

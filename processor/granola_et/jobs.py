@@ -143,7 +143,7 @@ def send_lines(job: Path, state: dict, final: bool) -> None:
         _restart_import(job, state)
         try:
             _send_parts(job, state, final)
-        except (granola.NeedsLogin, granola.ImportRefused):
+        except (granola.NeedsLogin, granola.NotSent, granola.ImportRefused):
             if state["parts_sent"] == 0:
                 state.clear()
                 state.update(before)

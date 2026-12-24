@@ -218,6 +218,7 @@ class ExpiringGranola:
         self.lose_response_to = None  # accept the first part of this upload, but drop the connection
         self.omit_upload_id_of = None  # accept the first part of this upload, but answer without its id
         self.break_after = None  # accept the first part of this upload, but answer with a server error
+        self.offline = None  # raise this while the session is being set up, before any call
         self.refuse_new = None  # answer a first part with this, creating nothing
 
     def call(self, tool, args, interactive=False):
@@ -372,7 +373,8 @@ def flagging(monkeypatch):
             pass
 
         async def initialize(self):
-            pass
+            if fake.offline:
+                raise fake.offline
 
         async def call_tool(self, tool, args, read_timeout_seconds):
             text = fake.call(tool, args)
@@ -398,6 +400,40 @@ def test_a_tool_error_after_the_new_note_was_made_does_not_make_another(queue, f
     for _ in range(3):
         assert jobs.process(job, force=True) == "failed"
     assert set(flagging.notes) == {"up_1", "up_2"}
+
+
+def unconfirmed_yesterday(queue, fake, monkeypatch):
+    """A job whose new note never got a confirmed first part, on the day after."""
+    job = interrupted_job(queue, fake)
+    fake.lose_response_to = "up_2"
+    assert jobs.process(job, force=True) == "failed"
+    tomorrow = datetime.now(timezone.utc) + timedelta(hours=25)
+    monkeypatch.setattr(jobs, "_now", lambda: tomorrow)
+    return job
+
+
+@pytest.mark.parametrize("error, status", [
+    (ConnectionError("network down"), "failed"),
+    (ExceptionGroup("transport", [ConnectionError("network down")]), "failed"),
+    (ExceptionGroup("transport", [granola.NeedsLogin("sign in")]), "needs-login"),
+])
+def test_a_new_note_that_never_reached_granola_does_not_wait_another_day(queue, flagging, monkeypatch, error, status):
+    job = unconfirmed_yesterday(queue, flagging, monkeypatch)
+    flagging.offline = error
+    assert jobs.process(job, force=True) == status
+    if status == "failed":
+        assert "network down" in json.loads((job / "state.json").read_text())["last_error"]
+    flagging.offline = None
+    assert jobs.process(job, force=True) == "imported"
+    assert flagging.notes["up_3"] == LONG
+
+
+def test_a_connection_lost_during_the_call_still_waits_a_day(queue, flagging, monkeypatch):
+    job = unconfirmed_yesterday(queue, flagging, monkeypatch)
+    flagging.lose_response_to = "up_3"
+    for _ in range(3):
+        assert jobs.process(job, force=True) == "failed"
+    assert set(flagging.notes) == {"up_1", "up_2", "up_3"}
 
 
 def test_a_folder_renamed_during_the_restart_does_not_delay_the_new_note(queue, expiring):
