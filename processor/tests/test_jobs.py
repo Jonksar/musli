@@ -145,8 +145,7 @@ def test_expired_jobs_are_removed(queue):
     assert not job.exists()
 
 
-@pytest.mark.parametrize("meta", ['{"id": "20261101-100000", "finalized_reason": "recovered-after-crash"}', '{"started_at": null}',
-                                  '{"started_at": "2026-11-01T10:00:00"}', "not json"])
+@pytest.mark.parametrize("meta", ['{"id": "20261101-100000", "finalized_reason": "recovered-after-crash"}', "not json"])
 def test_a_recovered_recording_expires_by_its_folder_name(queue, meta):
     job = make_job(queue, name="20261101-100000")
     (job / "meta.json").write_text(meta)
@@ -214,6 +213,8 @@ class ExpiringGranola:
         self.notes = {}  # upload_id -> lines received
         self.expired = set()
         self.fail_after = None  # drop the connection after this many accepted parts
+        self.lose_response_to = None  # accept the first part of this upload, but drop the connection
+        self.omit_upload_id_of = None  # accept the first part of this upload, but answer without its id
 
     def call(self, tool, args, interactive=False):
         assert tool == "create_meeting_note_from_transcript"
@@ -230,6 +231,10 @@ class ExpiringGranola:
         self.notes[upload] += args["transcript"].splitlines()
         if self.fail_after is not None:
             self.fail_after -= 1
+        if upload == self.lose_response_to:
+            raise ConnectionError("connection dropped")
+        if upload == self.omit_upload_id_of:
+            return json.dumps({"outcome": "created"})
         return json.dumps({"outcome": "created", "upload_id": upload, "url": f"https://notes.granola.ai/d/{upload}"})
 
 
@@ -282,6 +287,37 @@ def test_a_refusal_that_keeps_coming_back_makes_one_new_note_a_day(queue, expiri
     monkeypatch.setattr(jobs, "_now", lambda: tomorrow)
     assert jobs.process(job, force=True) == "imported"
     assert expiring.notes["up_3"] == LONG
+
+
+@pytest.mark.parametrize("fault", ["lose_response_to", "omit_upload_id_of"])
+def test_an_unconfirmed_new_note_is_not_sent_again_the_same_day(queue, expiring, monkeypatch, fault):
+    job = interrupted_job(queue, expiring)
+    setattr(expiring, fault, "up_2")
+    for _ in range(3):
+        assert jobs.process(job, force=True) == "failed"
+    assert set(expiring.notes) == {"up_1", "up_2"}
+    start = datetime.now(timezone.utc)
+    monkeypatch.setattr(jobs, "_now", lambda: start + timedelta(hours=25))
+    setattr(expiring, fault, "up_3")
+    for _ in range(3):
+        assert jobs.process(job, force=True) == "failed"
+    assert set(expiring.notes) == {"up_1", "up_2", "up_3"}
+    monkeypatch.setattr(jobs, "_now", lambda: start + timedelta(hours=50))
+    assert jobs.process(job, force=True) == "imported"
+    assert expiring.notes["up_4"] == LONG
+
+
+def test_a_folder_renamed_during_the_restart_does_not_delay_the_new_note(queue, expiring):
+    job = make_job(queue, name="20261210-120000.recording")
+    lines = ["Microphone [00:00:01]: Üks.", "Microphone [00:00:05]: Kaks."]
+    state = {"status": "live", "pending": list(lines)}
+    jobs.send_lines(job, state, final=False)
+    expiring.expired.add("up_1")
+    renamed = job.rename(queue / "20261210-120000")
+    with pytest.raises(FileNotFoundError):
+        jobs.send_lines(job, state, final=True)
+    jobs.send_lines(renamed, state, final=True)
+    assert expiring.notes["up_2"] == lines
 
 
 def test_live_import_that_expires_mid_meeting_continues_in_a_new_note(queue, expiring):

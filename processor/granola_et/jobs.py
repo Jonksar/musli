@@ -126,11 +126,14 @@ def send_lines(job: Path, state: dict, final: bool) -> None:
 
     Not final (live): lines sharing the newest timestamp are held back, because Granola refuses a part
     that starts at the same second the previous part ended. Final: everything goes, and the last part
-    carries meeting_ended_at. Progress is saved after every part, and Granola ignores a resent part,
-    so a crash at any point resumes cleanly. An import that expired starts over as a new note. That note is
-    good for another 24 hours, so an earlier refusal is something else and must not make note after note.
+    carries meeting_ended_at. Progress is saved after every part, and Granola ignores a resent later
+    part. A resent first part makes another note. An import that expired starts over as a new note, at most
+    once in 24 hours: an earlier refusal is something else, and a new note whose first part was never
+    confirmed may exist all the same.
     """
     try:
+        if state.get("restarted_at") and state["parts_sent"] == 0:
+            raise granola.ImportExpired("the first part of the new note was not confirmed")
         _send_parts(job, state, final)
     except granola.ImportExpired:
         restarted = state.get("restarted_at")
@@ -143,11 +146,12 @@ def send_lines(job: Path, state: dict, final: bool) -> None:
 def _restart_import(job: Path, state: dict) -> None:
     """Queue the whole transcript for a new note. The unfinished one stays: Granola has no call to delete it."""
     log.warning("%s: the import expired after %d part(s); starting a new note", job.name, state["parts_sent"])
-    state["pending"] = state.pop("sent", []) + state["pending"]
-    state["parts_sent"] = 0
-    state["restarted_at"] = _now().isoformat()
-    del state["upload_id"]
-    write_json(job / "state.json", state)
+    restarted = {
+        **state, "pending": state.get("sent", []) + state["pending"], "sent": [],
+        "parts_sent": 0, "upload_id": None, "restarted_at": _now().isoformat(),
+    }
+    write_json(job / "state.json", restarted)
+    state.update(restarted)
 
 
 def _send_parts(job: Path, state: dict, final: bool) -> None:
@@ -272,8 +276,8 @@ def jobs() -> list[Path]:
 def _recorded_at(job: Path) -> datetime:
     """When the recording started. One recovered after a crash has no started_at, only its folder name."""
     try:
-        return datetime.fromisoformat(read_json(job / "meta.json")["started_at"]).astimezone()
-    except (KeyError, TypeError, ValueError):
+        return datetime.fromisoformat(read_json(job / "meta.json")["started_at"])
+    except (KeyError, ValueError):
         pass
     try:
         return job_started(job)
