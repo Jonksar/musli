@@ -59,7 +59,7 @@ müsli updates itself. Every 15 minutes it checks this repository, and when `mai
 - **Your own changes are safe.** It only fast-forwards a clone that is on `main` with no local commits or edited files; otherwise it skips the update. Files git doesn't track are left alone.
 - **Microphone permission.** macOS ties the permission to the exact capture app, so the app is replaced only when its code changed. When that happens you get a notification, and the update log says so: allow the microphone and system audio if macOS asks again, or meetings are not recorded.
 
-The updater is [`update.sh`](update.sh), and it logs to `logs/com.granola-et.update.log`. If you installed müsli before December 23, 2026, run `git pull && ./install.sh` once to get it.
+The updater is [`update.sh`](update.sh), and it logs to `logs/com.granola-et.update.log`. If you installed müsli before it had automatic updates, run `git pull && ./install.sh` once to get them.
 
 ## What you get, and what you don't
 
