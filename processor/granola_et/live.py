@@ -1,8 +1,9 @@
 """Live mode: transcribe a recording while it is still being made and stream it into Granola.
 
 The capture app starts `granola-et live <queue>/<id>.recording` when Granola starts recording.
-Once about a minute of speech is in, the language is checked; if Estonian, the growing WAVs are
-transcribed in 15-60 s pieces cut at pauses, and each piece is sent as a part of one Granola note.
+Once about a minute of speech is in, the language is checked, and again every 5 minutes until it is
+Estonian or the recording ends. If Estonian, the growing WAVs are transcribed in 15-60 s pieces
+cut at pauses, and each piece is sent as a part of one Granola note.
 When the capture app finalizes the session (writes meta.json and renames the folder), the rest is
 transcribed and the last part closes the note. If this process stops early, `granola-et process`
 finishes the job from the saved state.
@@ -22,11 +23,10 @@ from . import asr, audio, granola, jobs, transcript
 from .jobs import read_json, write_json
 from .transcript import Segment
 
-POLL = float(os.environ.get("GRANOLA_ET_LIVE_POLL", 10))
+POLL = float(os.environ.get("GRANOLA_ET_LIVE_POLL", "10"))
 MIN_CHUNK, MAX_CHUNK = 15.0, 60.0
 WAIT_FOR = 25.0  # seconds of new audio before cutting a live chunk
-LANGUAGE_PROBE = 300.0  # look at no more than the first 5 minutes to decide the language
-GIVE_UP_LANGUAGE = 600.0  # no decision after 10 minutes: leave it to the after-the-meeting pass
+LANGUAGE_PROBE = 300.0  # look at no more than the latest 5 minutes to decide the language
 STALL = 1800.0  # files stopped growing for 30 minutes without a finalize: the capture app died
 THREADS = 4  # leave room for Granola and the call app
 
@@ -45,6 +45,8 @@ def resolve(path: Path) -> Path | None:
 def available(job: Path) -> float:
     """Seconds written on every channel that exists so far."""
     lengths = [audio.available_seconds(job / f"{c}.wav") for c in CHANNELS if (job / f"{c}.wav").exists()]
+    if not job.exists():
+        raise FileNotFoundError(job)
     return min(lengths, default=0.0)
 
 
@@ -67,21 +69,24 @@ def _run(path: Path) -> str:
     write_json(path / "state.json", state)
     log.info("%s: live mode started", path.name)
     last_growth, last_len = time.monotonic(), -1.0
+    next_check = 0.0
     while True:
         job = resolve(path)
         if job is None:
             return "gone"
         meta = read_json(job / "meta.json")
         final = bool(meta)
-        length = available(job)
-        if length != last_len:
-            last_growth, last_len = time.monotonic(), length
-        elif time.monotonic() - last_growth > STALL:
-            log.warning("%s: recording stopped growing; leaving it for the after-the-meeting pass", job.name)
-            return state["status"]
         try:
-            if state["status"] == "listening":
+            length = available(job)
+            if length != last_len:
+                last_growth, last_len = time.monotonic(), length
+            elif time.monotonic() - last_growth > STALL:
+                log.warning("%s: recording stopped growing; leaving it for the after-the-meeting pass", job.name)
+                return state["status"]
+            if state["status"] == "listening" and (final or length >= next_check):
                 decided = _decide_language(job, state, length, final)
+                if decided == "other":
+                    next_check = length + LANGUAGE_PROBE
                 if decided == "pending":  # not Estonian or unsure: the after-the-meeting pass decides
                     return decided
             if state["status"] == "live" and final:
@@ -93,6 +98,8 @@ def _run(path: Path) -> str:
                 return state["status"]
             if state["status"] == "live":
                 advance(job, state, final=False)
+                if available(job) - state["committed"] > MAX_CHUNK:
+                    continue
             # still "listening": wait for more speech
         except FileNotFoundError:
             if path.exists():  # a real missing file (whisper-cli, a model), not the rename below
@@ -112,9 +119,11 @@ def _run(path: Path) -> str:
 
 
 def _decide_language(job: Path, state: dict, length: float, final: bool) -> str:
-    probe = min(length, LANGUAGE_PROBE)
-    channels = {c: audio.read_range(job / f"{c}.wav", 0, probe) for c in CHANNELS if (job / f"{c}.wav").exists()}
-    if sum(audio.voiced_seconds(s) for s in channels.values()) < 60 and not final and length < GIVE_UP_LANGUAGE:
+    start = max(0.0, length - LANGUAGE_PROBE)
+    channels = {c: audio.read_range(job / f"{c}.wav", start, length) for c in CHANNELS if (job / f"{c}.wav").exists()}
+    if not job.exists():
+        raise FileNotFoundError(job)
+    if sum(audio.voiced_seconds(s) for s in channels.values()) < 60 and not final:
         return "listening"  # not enough speech yet
     verdict = asr.identify(channels)
     log.info("%s: live language check after %.0fs: %s (%s)", job.name, length, verdict.language, verdict.reason)
@@ -123,11 +132,11 @@ def _decide_language(job: Path, state: dict, length: float, final: bool) -> str:
         write_json(job / "state.json", state)
         jobs.notify("Estonian meeting detected: a live Estonian transcript is being added to Granola.")
         return "live"
-    if verdict.language is None and not final and length < GIVE_UP_LANGUAGE:
-        return "listening"
+    if not final:
+        return verdict.language or "listening"
     # not Estonian, or unsure: the after-the-meeting pass looks at the whole recording instead
+    write_json(job / "state.json", {**state, "status": "pending"})
     state["status"] = "pending"
-    write_json(job / "state.json", state)
     return "pending"
 
 
@@ -156,8 +165,8 @@ def finish(job: Path, state: dict) -> None:
         advance(job, state, final=True)
     jobs.send_lines(job, state, final=True)
     if state.get("parts_sent", 0) == 0:
-        state["status"] = "skipped"  # nothing was said
-        write_json(job / "state.json", state)
+        write_json(job / "state.json", {**state, "status": "skipped"})  # nothing was said
+        state["status"] = "skipped"
 
 
 def _cut(job: Path, start: float, end: float, max_len: float) -> float:
@@ -183,6 +192,8 @@ def transcribe_window(job: Path, state: dict, start: float, end: float) -> list[
             audio.write_samples(samples, clip)
             segs = asr.transcribe(clip, speaker, threads=THREADS)
             found[c] = [Segment(s.start + start, s.end + start, s.text, s.speaker) for s in segs]
+    if not job.exists():
+        raise FileNotFoundError(job)
     system = found.get("system", [])
     recent = [Segment(**d) for d in state.get("recent_system", [])]  # echo can straddle the cut
     lines = transcript.format_lines(transcript.merge(found.get("mic", []), system, context=recent))

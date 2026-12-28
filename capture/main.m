@@ -285,7 +285,8 @@ static NSError *CAError(NSString *what, OSStatus status) {
     AudioObjectID _tap, _aggregate;
     AudioDeviceIOProcID _proc;
     dispatch_queue_t _ioQueue;
-    AudioObjectPropertyListenerBlock _listener;
+    AudioObjectPropertyListenerBlock _listener, _rateListener;
+    AVAudioFormat *_format;  // used on _ioQueue only
 }
 
 - (instancetype)initWithWriter:(WavWriter *)writer {
@@ -328,11 +329,14 @@ static NSError *CAError(NSString *what, OSStatus status) {
     UInt32 size = sizeof(asbd);
     st = AudioObjectGetPropertyData(_tap, &a, 0, NULL, &size, &asbd);
     if (st != noErr) { if (error) *error = CAError(@"read tap format", st); [self stop]; return NO; }
-    AVAudioFormat *format = [[AVAudioFormat alloc] initWithStreamDescription:&asbd];
+    [self followRateWithFormat:asbd];
 
     WavWriter *writer = _writer;
+    __weak SystemAudioCapture *weakSelf = self;
     st = AudioDeviceCreateIOProcIDWithBlock(&_proc, _aggregate, _ioQueue, ^(const AudioTimeStamp *now, const AudioBufferList *input, const AudioTimeStamp *inTime, AudioBufferList *output, const AudioTimeStamp *outTime) {
-        AVAudioPCMBuffer *buf = [[AVAudioPCMBuffer alloc] initWithPCMFormat:format bufferListNoCopy:input deallocator:nil];
+        SystemAudioCapture *me = weakSelf;
+        if (!me) return;
+        AVAudioPCMBuffer *buf = [[AVAudioPCMBuffer alloc] initWithPCMFormat:me->_format bufferListNoCopy:input deallocator:nil];
         if (buf) [writer append:buf];
     });
     if (st != noErr) { if (error) *error = CAError(@"create IO proc", st); [self stop]; return NO; }
@@ -344,6 +348,11 @@ static NSError *CAError(NSString *what, OSStatus status) {
 
 - (void)stop {
     [self unwatchDefaultOutput];
+    if (_rateListener) {
+        AudioObjectPropertyAddress a = Addr(kAudioDevicePropertyNominalSampleRate);
+        AudioObjectRemovePropertyListenerBlock(_aggregate, &a, _ioQueue, _rateListener);
+        _rateListener = nil;
+    }
     if (_aggregate != kAudioObjectUnknown) {
         if (_proc) { AudioDeviceStop(_aggregate, _proc); AudioDeviceDestroyIOProcID(_aggregate, _proc); }
         AudioHardwareDestroyAggregateDevice(_aggregate);
@@ -351,6 +360,36 @@ static NSError *CAError(NSString *what, OSStatus status) {
     if (_tap != kAudioObjectUnknown) AudioHardwareDestroyProcessTap(_tap);
     _proc = NULL;
     _aggregate = _tap = kAudioObjectUnknown;
+}
+
+// The tap delivers frames at the aggregate device's rate, but kAudioTapPropertyFormat keeps the rate from when
+// the tap was made. They part when the output device changes rate: AirPods drop from 48 to 24 kHz as soon as
+// something opens their microphone.
+- (void)followRateWithFormat:(AudioStreamBasicDescription)tapFormat {
+    AudioObjectID aggregate = _aggregate;
+    __weak SystemAudioCapture *weakSelf = self;
+    _rateListener = ^(UInt32 n, const AudioObjectPropertyAddress *addrs) {
+        SystemAudioCapture *me = weakSelf;
+        AudioObjectPropertyAddress a = Addr(kAudioDevicePropertyNominalSampleRate);
+        AudioStreamBasicDescription asbd = tapFormat;
+        Float64 rate = 0;
+        UInt32 size = sizeof(rate);
+        if (!me) return;
+        OSStatus st = AudioObjectGetPropertyData(aggregate, &a, 0, NULL, &size, &rate);
+        if (st != noErr || rate <= 0) {
+            if (!me->_format) me->_format = [[AVAudioFormat alloc] initWithStreamDescription:&asbd];
+            Log(@"could not read the system audio rate (OSStatus %d); assuming %.0f Hz", (int)st, me->_format.sampleRate);
+            return;
+        }
+        if (me->_format && me->_format.sampleRate == rate) return;
+        asbd.mSampleRate = rate;
+        me->_format = [[AVAudioFormat alloc] initWithStreamDescription:&asbd];
+        Log(@"system audio arrives at %.0f Hz", asbd.mSampleRate);
+    };
+    AudioObjectPropertyAddress a = Addr(kAudioDevicePropertyNominalSampleRate);
+    OSStatus st = AudioObjectAddPropertyListenerBlock(aggregate, &a, _ioQueue, _rateListener);
+    if (st != noErr) Log(@"could not watch the system audio rate (OSStatus %d)", (int)st);
+    dispatch_sync(_ioQueue, ^{ self->_format = nil; self->_rateListener(1, &a); });
 }
 
 // The aggregate device is clocked by the output device; rebuild when the user switches output.
