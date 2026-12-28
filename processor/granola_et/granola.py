@@ -189,19 +189,44 @@ def login() -> str:
     return call("get_account_info", {}, interactive=True)
 
 
-def find_title(started: datetime, ended: datetime) -> str | None:
-    """Title of the Granola note created when this recording started, if exactly one fits."""
+def _search(since: datetime, until: datetime) -> tuple[list[tuple[str, str, datetime]], bool]:
+    """The user's own notes in this period as (id, title, creation time), and whether those are certainly all."""
     text = call("search_meetings", {
-        "from_date": (started - timedelta(hours=2)).isoformat(),
-        "to_date": (ended + timedelta(hours=1)).isoformat(),
+        "from_date": since.isoformat(), "to_date": until.isoformat(),
         "captured_by_me_only": True, "max_participants": 0, "limit": 20,
     })
-    matches = []
-    for m in re.finditer(r'<meeting id="[^"]+" title="([^"]*)"[^>]*?created_at="([^"]+)"', text):
-        created = datetime.fromisoformat(m.group(2))
-        if abs((created - started).total_seconds()) <= 600:
-            matches.append(html.unescape(m.group(1)))
+    found = re.findall(r'<meeting id="([^"]+)" title="([^"]*)"[^>]*?created_at="([^"]+)"', text)
+    count = re.search(r'<meetings_data [^>]*\bcount="(\d+)"', text)
+    complete = 'has_more="false"' in text and count is not None and int(count.group(1)) == len(found)
+    return [(note, html.unescape(title), datetime.fromisoformat(created)) for note, title, created in found], complete
+
+
+def find_title(started: datetime, ended: datetime) -> str | None:
+    """Title of the Granola note created when this recording started, if exactly one fits."""
+    notes, _ = _search(started - timedelta(hours=2), ended + timedelta(hours=1))
+    matches = [title for _, title, created in notes if abs((created - started).total_seconds()) <= 600]
     return matches[0] if len(matches) == 1 else None
+
+
+def find_imports(title: str, started: datetime) -> list[str]:
+    """Ids of the notes an import with this title and start time has made, unfinished ones included.
+
+    Granola does not look for an earlier import of the same source when that one was sent with allow_duplicate,
+    so sending the part again cannot answer this. An answer that may leave notes out is an error.
+    """
+    notes, complete = _search(started - timedelta(minutes=1), started + timedelta(minutes=1))
+    if not complete:
+        raise RuntimeError(f"Granola's list of notes may be incomplete: {len(notes)} read")
+    return [note for note, noted, created in notes if (noted, created) == (title, started)]
+
+
+def read_transcript(note: str) -> str:
+    pages, offset = [], 0
+    while offset is not None:
+        page = json.loads(call("get_meeting_transcript", {"meeting_ids": [note], "offset": offset}))["meetings"][0]
+        pages.append(page["transcript"] or "")
+        offset = page.get("next_offset")
+    return "\n".join(pages)
 
 
 def import_part(args: dict) -> dict:

@@ -78,6 +78,7 @@ In English: thanks for coming, three topics today, starting with the budget. Mar
 - **Numbers as words.** The Estonian model writes "kaksteist tuhat viissada eurot" rather than "12 500 eurot".
 - **Estonian only.** If the meeting is in another language, or has under a minute of speech, no note is created.
 - **An import can start over.** Granola closes an unfinished import after 24 hours. müsli then writes the transcript to a new note and leaves the unfinished one. Check that the new note starts at the beginning before you delete the old one: if the import began before you updated to this version, the new note holds only the rest.
+- **An answer from Granola can get lost.** If müsli doesn't hear back about the first text of a meeting, it waits ten minutes and looks for the note in Granola. If the whole transcript isn't there, müsli sends it again, so you may find a short unfinished note beside the full one.
 
 ## Accuracy
 

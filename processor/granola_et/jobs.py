@@ -12,13 +12,18 @@ import logging
 import os
 import shutil
 import subprocess
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from . import asr, audio, config, granola, transcript
 
 log = logging.getLogger("granola-et")
+
+# How long after an unconfirmed first part to ask Granola for its note. The call itself can last five minutes, and
+# the first retry after a meeting comes after ten in any case.
+CONFIRM_AFTER = timedelta(minutes=10)
+CREATED_NOTHING = (granola.NeedsLogin, granola.NotSent, granola.ImportRefused)
 
 
 def setup_logging() -> None:
@@ -127,13 +132,16 @@ def send_lines(job: Path, state: dict, final: bool) -> None:
     Not final (live): lines sharing the newest timestamp are held back, because Granola refuses a part
     that starts at the same second the previous part ended. Final: everything goes, and the last part
     carries meeting_ended_at. Progress is saved after every part, and Granola ignores a resent later
-    part. A resent first part makes another note. An import that expired starts over as a new note, at most
-    once in 24 hours: an earlier refusal is something else, and a new note whose first part was never
-    confirmed may exist all the same. A first part that certainly created nothing does not count.
+    part. A resent first part makes another note, so one that was never confirmed is sent again only when
+    Granola does not have it. An import that expired starts over as a new note, at most once in 24 hours: an
+    earlier refusal is something else, and a new note whose first part was never confirmed may exist all the
+    same. A first part that certainly created nothing does not count.
     """
     try:
         if state.get("restarted_at") and state["parts_sent"] == 0:
             raise granola.ImportExpired("the first part of the new note was not confirmed")
+        if state.get("unconfirmed") and _arrived_whole(job, state):
+            return
         _send_parts(job, state, final)
     except granola.ImportExpired:
         restarted = state.get("restarted_at")
@@ -143,7 +151,7 @@ def send_lines(job: Path, state: dict, final: bool) -> None:
         _restart_import(job, state)
         try:
             _send_parts(job, state, final)
-        except (granola.NeedsLogin, granola.NotSent, granola.ImportRefused):
+        except CREATED_NOTHING:
             if state["parts_sent"] == 0:
                 state.clear()
                 state.update(before)
@@ -151,9 +159,43 @@ def send_lines(job: Path, state: dict, final: bool) -> None:
             raise
 
 
+def _arrived_whole(job: Path, state: dict) -> bool:
+    """Ask Granola about a first part it never confirmed, and close the import if that was the whole transcript.
+
+    False means Granola does not have it. ImportExpired means the import cannot go on: its note is there but the
+    upload_id is lost, or Granola has not been able to tell for a day.
+    """
+    first = state["unconfirmed"]
+    waited = _now() - datetime.fromisoformat(first["sent_at"])
+    if waited < CONFIRM_AFTER:
+        raise RuntimeError("the first part was not confirmed; too soon to ask Granola for its note")
+    try:
+        notes = granola.find_imports(state["title"], job_started(job))
+        said = transcript.letters("\n".join(state["pending"]))
+        whole = next((n for n in notes if first["whole"] and transcript.letters(granola.read_transcript(n)) >= said), None)
+    except granola.NeedsLogin:
+        raise
+    except Exception as exc:
+        if waited < timedelta(hours=24):
+            raise
+        raise granola.ImportExpired("no answer for a day about an unconfirmed first part") from exc
+    if not notes:
+        log.info("%s: the unconfirmed first part did not reach Granola; sending it again", job.name)
+        return False
+    if not whole:
+        raise granola.ImportExpired("the first part arrived, but its upload_id is lost")
+    state.update(
+        status="imported", outcome="found", note_url=f"https://notes.granola.ai/d/{whole}",
+        parts_sent=1, sent=state["pending"], pending=[], unconfirmed=None,
+    )
+    write_json(job / "state.json", state)
+    log.info("%s: the whole transcript had arrived unconfirmed %s", job.name, state["note_url"])
+    return True
+
+
 def _restart_import(job: Path, state: dict) -> None:
     """Queue the whole transcript for a new note. The unfinished one stays: Granola has no call to delete it."""
-    log.warning("%s: the import expired after %d part(s); starting a new note", job.name, state["parts_sent"])
+    log.warning("%s: the import broke off after %d confirmed part(s); starting a new note", job.name, state.get("parts_sent", 0))
     restarted = {
         **state, "pending": state.get("sent", []) + state["pending"], "sent": [],
         "parts_sent": 0, "upload_id": None, "restarted_at": _now().isoformat(),
@@ -193,10 +235,23 @@ def _send_parts(job: Path, state: dict, final: bool) -> None:
             args["meeting_ended_at"] = state.get("ended_at") or local_iso()
         else:
             args["more_parts"] = True
-        result = granola.import_part(args)
+        if first:
+            earlier = state.get("unconfirmed")
+            sending = {**state, "unconfirmed": {"sent_at": _now().isoformat(), "whole": last_part}}
+            write_json(job / "state.json", sending)  # before the call, which this process may not survive
+            state.update(sending)
+        try:
+            result = granola.import_part(args)
+        except CREATED_NOTHING:
+            if first:
+                state["unconfirmed"] = earlier
+                with suppress(FileNotFoundError):  # renamed during the call; the caller must see that nothing was made
+                    write_json(job / "state.json", state)
+            raise
         if first:
             if not last_part and not result.get("upload_id"):
                 raise RuntimeError("Granola returned no upload_id for a multi-part import")
+            state["unconfirmed"] = None
             state["upload_id"] = result.get("upload_id")
             state["note_url"] = result.get("url")
             if state.get("status") == "live":

@@ -92,6 +92,12 @@ def chunk(lines: list[str], max_chars: int = MAX_CHARS) -> list[str]:
     return ["\n".join(p) for p in parts if p]
 
 
+def letters(text: str) -> int:
+    """How much was said: letters and digits, without speaker labels and times. Takes our lines and Granola's."""
+    said = re.sub(rf"^(?:{MIC}|{SYSTEM})(?: \[[\d:]+\])?: ", "", text, flags=re.MULTILINE)
+    return len(re.sub(r"\W", "", said))
+
+
 def line_time(line: str) -> str:
     m = re.search(r"\[(\d\d:\d\d:\d\d)\]:", line)
     return m.group(1) if m else ""

@@ -1,15 +1,17 @@
 import contextlib
+import html
 import json
 import os
 import time
 import wave
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
 from mcp import types
 
-from granola_et import asr, config, granola, jobs
+from granola_et import asr, config, granola, jobs, live
 from granola_et.asr import LanguageVerdict
 from granola_et.transcript import MIC, SYSTEM, Segment
 
@@ -46,7 +48,7 @@ class FakeGranola:
     def import_part(self, args):
         if self.fail_on_part is not None and len(self.calls) == self.fail_on_part:
             self.fail_on_part = None
-            raise ConnectionError("network down")
+            raise granola.NotSent("network down")
         self.calls.append(args)
         if "source" in args:
             key = args["source"]["meeting_id"]
@@ -208,11 +210,14 @@ def test_live_parts_hold_back_the_newest_second_and_close_on_final(queue, monkey
 class ExpiringGranola:
     """Granola's side of an import, at the MCP call: parts of an upload are refused once it is expired."""
 
+    page = 1000  # characters of a transcript in one answer
+
     REFUSAL = ("This multi-part import has expired: all parts must be sent within 24 hours of the first part. "
                "Start a new import, without upload_id.")
 
     def __init__(self):
         self.notes = {}  # upload_id -> lines received
+        self.headers = {}  # upload_id -> title and start time
         self.expired = set()
         self.fail_after = None  # drop the connection after this many accepted parts
         self.lose_response_to = None  # accept the first part of this upload, but drop the connection
@@ -220,8 +225,35 @@ class ExpiringGranola:
         self.break_after = None  # accept the first part of this upload, but answer with a server error
         self.offline = None  # raise this while the session is being set up, before any call
         self.refuse_new = None  # answer a first part with this, creating nothing
+        self.lookup = None  # answer a search with this, or raise it
+
+    def search(self, args):
+        """Every note in range, and Granola's own recording, made in the same second under its own title."""
+        since, until = (datetime.fromisoformat(args[k]) for k in ("from_date", "to_date"))
+        own = ("Projekti ülevaade", next(iter(self.headers.values()))[1]) if self.headers else None
+        notes = [*self.headers.items(), *([("own", own)] if own else [])]
+        found = [
+            f'<meeting id="{key}" title="{html.escape(title)}" meeting_at="{at}" summary_status="transcript_only" created_at="{at}">\n</meeting>'
+            for key, (title, at) in notes if since <= datetime.fromisoformat(at) <= until
+        ]
+        return (f'<pagination has_more="false" total_count="{len(found)}" completion_status="exhausted" />\n\n'
+                f'<meetings_data workspace_name="Test" accessible_meetings="9" count="{len(found)}">\n' + "\n\n".join(found) + "\n</meetings_data>")
+
+    def transcript(self, args):
+        (key,) = args["meeting_ids"]
+        text = "\n\n".join(line.split(" [")[0] + ": " + line.split("]: ")[1] for line in self.notes[key])
+        page = {"meeting_id": key, "total_chars": len(text), "transcript": text[args["offset"] :][: self.page] or None}
+        if args["offset"] + self.page < len(text):
+            page["next_offset"] = args["offset"] + self.page
+        return json.dumps({"meetings": [page]})
 
     def call(self, tool, args, interactive=False):
+        if tool == "search_meetings":
+            if isinstance(self.lookup, Exception):
+                raise self.lookup
+            return self.search(args) if self.lookup is None else self.lookup
+        if tool == "get_meeting_transcript":
+            return self.transcript(args)
         assert tool == "create_meeting_note_from_transcript"
         if self.fail_after == 0:
             self.fail_after = None
@@ -237,14 +269,15 @@ class ExpiringGranola:
             assert args["title"] and args["meeting_started_at"] and args["allow_duplicate"] is True
             upload = f"up_{len(self.notes) + 1}"
             self.notes[upload] = []
+            self.headers[upload] = (args["title"], args["meeting_started_at"])
         self.notes[upload] += args["transcript"].splitlines()
         if self.fail_after is not None:
             self.fail_after -= 1
-        if upload == self.lose_response_to:
+        if self.lose_response_to in (upload, "every upload"):
             raise ConnectionError("connection dropped")
-        if upload == self.break_after:
+        if self.break_after in (upload, "every upload"):
             return "Internal error"
-        if upload == self.omit_upload_id_of:
+        if self.omit_upload_id_of in (upload, "every upload"):
             return json.dumps({"outcome": "created"})
         return json.dumps({"outcome": "created", "upload_id": upload, "url": f"https://notes.granola.ai/d/{upload}"})
 
@@ -359,7 +392,7 @@ def test_an_answer_that_says_nothing_about_the_new_note_waits_a_day(queue, expir
 
 @pytest.fixture
 def flagging(monkeypatch):
-    """ExpiringGranola behind the MCP session, with every answer that is not JSON flagged as a tool error."""
+    """ExpiringGranola behind the MCP session, with every refusal in plain text flagged as a tool error."""
     fake = ExpiringGranola()
 
     class Session:
@@ -378,7 +411,7 @@ def flagging(monkeypatch):
 
         async def call_tool(self, tool, args, read_timeout_seconds):
             text = fake.call(tool, args)
-            return types.CallToolResult(content=[types.TextContent(type="text", text=text)], is_error=not text.startswith("{"))
+            return types.CallToolResult(content=[types.TextContent(type="text", text=text)], is_error=text[:1] not in "{<")
 
     monkeypatch.setattr(granola, "_provider", lambda interactive: None)
     monkeypatch.setattr(granola, "create_mcp_http_client", lambda auth: contextlib.nullcontext())
@@ -434,6 +467,272 @@ def test_a_connection_lost_during_the_call_still_waits_a_day(queue, flagging, mo
     for _ in range(3):
         assert jobs.process(job, force=True) == "failed"
     assert set(flagging.notes) == {"up_1", "up_2", "up_3"}
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    """Moves the time jobs see: clock(minutes=5) is five minutes later."""
+    now = [datetime.now(timezone.utc)]
+    monkeypatch.setattr(jobs, "_now", lambda: now[0])
+
+    def forward(**delta):
+        now[0] += timedelta(**delta)
+    return forward
+
+
+def fresh_job(queue, lines, title='Plaan & "eelarve" (Estonian transcript)'):
+    job = make_job(queue)
+    jobs.write_json(job / "state.json", {"status": "transcribed", "title": title, "pending": lines})
+    return job
+
+
+SHORT = LONG[:3]  # one part
+
+UNCONFIRMED = ["lose_response_to", "omit_upload_id_of", "break_after"]
+
+
+@pytest.mark.parametrize("fault", UNCONFIRMED)
+def test_an_unconfirmed_first_part_is_not_sent_again_at_once(queue, flagging, clock, fault):
+    job = fresh_job(queue, LONG)
+    setattr(flagging, fault, "up_1")
+    for _ in range(5):
+        assert jobs.process(job, force=True) == "failed"
+        clock(minutes=1)
+    assert set(flagging.notes) == {"up_1"}
+
+
+@pytest.mark.parametrize("fault", UNCONFIRMED)
+def test_an_import_with_an_unconfirmed_first_part_starts_over_after_ten_minutes(queue, flagging, clock, fault):
+    job = fresh_job(queue, LONG)
+    setattr(flagging, fault, "up_1")
+    assert jobs.process(job) == "failed"
+    clock(minutes=11)
+    assert jobs.process(job) == "imported"
+    assert set(flagging.notes) == {"up_1", "up_2"}
+    assert flagging.notes["up_2"] == LONG
+
+
+def test_a_first_part_that_is_never_confirmed_makes_one_more_note_a_day(queue, expiring, clock):
+    job = fresh_job(queue, LONG)
+    expiring.lose_response_to = "every upload"
+    for hours, notes in [(0, 1), (1, 2), (22, 2), (3, 3), (20, 3), (5, 4)]:
+        clock(hours=hours)
+        for _ in range(3):
+            assert jobs.process(job, force=True) == "failed"
+        assert len(expiring.notes) == notes
+    expiring.lose_response_to = None
+    clock(hours=25)
+    assert jobs.process(job, force=True) == "imported"
+    assert expiring.notes["up_5"] == LONG
+
+
+def test_a_process_killed_while_sending_does_not_make_a_second_note_when_it_restarts(queue, expiring, clock, monkeypatch):
+    job = fresh_job(queue, LONG)
+
+    def killed(tool, args, interactive=False):
+        expiring.call(tool, args)
+        raise KeyboardInterrupt
+    with monkeypatch.context() as m:
+        m.setattr(granola, "call", killed)
+        with pytest.raises(KeyboardInterrupt):
+            jobs.process(job)
+    assert jobs.process(job, force=True) == "failed"
+    assert set(expiring.notes) == {"up_1"}
+
+
+@pytest.mark.parametrize("fault", ["lose_response_to", "break_after"])
+def test_a_whole_transcript_that_arrived_unconfirmed_is_not_imported_twice(queue, flagging, clock, fault):
+    job = fresh_job(queue, SHORT)
+    setattr(flagging, fault, "up_1")
+    assert jobs.process(job) == "failed"
+    clock(minutes=11)
+    assert jobs.process(job) == "imported"
+    assert flagging.notes == {"up_1": SHORT}
+    assert not job.exists()
+
+
+@pytest.mark.parametrize("kept", [0, 9])
+def test_a_note_without_the_whole_transcript_does_not_count_as_the_import(queue, expiring, clock, kept):
+    lines = [f"Microphone [00:00:{i:02d}]: Jah." for i in range(10)]
+    job = fresh_job(queue, lines)
+    expiring.lose_response_to = "up_1"
+    assert jobs.process(job) == "failed"
+    expiring.notes["up_1"] = lines[:kept]
+    clock(minutes=11)
+    assert jobs.process(job) == "imported"
+    assert expiring.notes["up_2"] == lines
+
+
+def test_a_first_part_lost_on_the_way_is_sent_after_ten_minutes(queue, expiring, clock):
+    job = fresh_job(queue, SHORT)
+    expiring.refuse_new = ConnectionError("connection dropped")
+    assert jobs.process(job) == "failed"
+    expiring.refuse_new = None
+    assert jobs.process(job, force=True) == "failed"
+    clock(minutes=11)
+    assert jobs.process(job, force=True) == "imported"
+    assert expiring.notes == {"up_1": SHORT}
+
+
+def test_first_parts_that_granola_does_not_have_are_sent_again_until_one_arrives(queue, expiring, clock):
+    job = fresh_job(queue, LONG)
+    expiring.refuse_new = ConnectionError("connection dropped")
+    for _ in range(4):
+        assert jobs.process(job, force=True) == "failed"
+        clock(minutes=11)
+    expiring.refuse_new = None
+    assert jobs.process(job, force=True) == "imported"
+    assert expiring.notes == {"up_1": LONG}
+
+
+def test_a_note_left_by_an_expired_import_is_not_taken_for_the_new_one(queue, expiring, clock):
+    lines = [f"Microphone [00:00:{i:02d}]: Jah." for i in range(30)]
+    job = make_job(queue)
+    state = {"status": "live", "title": "Test (Estonian transcript)", "pending": lines[:]}
+    jobs.send_lines(job, state, final=False)
+    expiring.expired.add("up_1")
+    expiring.refuse_new = ConnectionError("connection dropped")
+    with pytest.raises(ConnectionError):
+        jobs.send_lines(job, state, final=True)
+    expiring.refuse_new = None
+    clock(hours=25)
+    jobs.send_lines(job, state, final=True)
+    assert expiring.notes == {"up_1": lines[:-1], "up_2": lines}
+
+
+CUT_SHORT = ('<pagination has_more="true" total_count="40" completion_status="incomplete" />\n'
+             '<meetings_data count="0"></meetings_data>')
+
+
+@pytest.mark.parametrize("answer", [
+    ConnectionError("network down"), granola.NotSent("network down"), "Too many requests, try again later.", CUT_SHORT,
+    '<pagination has_more="false" /><meetings_data count="1"><note title="in a new format" /></meetings_data>',
+])
+def test_no_new_note_for_a_day_while_granola_cannot_say_what_it_has(queue, expiring, clock, answer):
+    job = fresh_job(queue, SHORT)
+    expiring.lose_response_to = "up_1"
+    assert jobs.process(job) == "failed"
+    expiring.lookup = answer
+    for hours in (1, 22):
+        clock(hours=hours)
+        assert jobs.process(job, force=True) == "failed"
+    assert set(expiring.notes) == {"up_1"}
+    clock(hours=2)
+    assert jobs.process(job, force=True) == "imported"
+    assert expiring.notes["up_2"] == SHORT
+
+
+def test_a_lookup_without_sign_in_asks_for_sign_in(queue, expiring, clock):
+    job = fresh_job(queue, SHORT)
+    expiring.lose_response_to = "up_1"
+    assert jobs.process(job) == "failed"
+    clock(hours=25)
+    expiring.lookup = granola.NeedsLogin("sign in")
+    assert jobs.process(job, force=True) == "needs-login"
+    assert set(expiring.notes) == {"up_1"}
+
+
+@pytest.mark.parametrize("lines", [SHORT, LONG], ids=["one part", "three parts"])
+@pytest.mark.parametrize("answer", NOTHING_CREATED)
+def test_a_first_part_that_created_nothing_is_tried_again_at_once(queue, expiring, clock, answer, lines):
+    job = fresh_job(queue, lines)
+    expiring.refuse_new = answer
+    for _ in range(2):
+        assert jobs.process(job, force=True) in ("failed", "needs-login")
+    expiring.refuse_new = None
+    assert jobs.process(job, force=True) == "imported"
+    assert expiring.notes == {"up_1": lines}
+
+
+def test_a_first_part_that_never_reached_granola_is_tried_again_at_once(queue, flagging, clock):
+    job = fresh_job(queue, SHORT)
+    flagging.offline = ConnectionError("network down")
+    assert jobs.process(job) == "failed"
+    flagging.offline = None
+    assert jobs.process(job, force=True) == "imported"
+    assert flagging.notes == {"up_1": SHORT}
+
+
+@pytest.mark.parametrize("answer", NOTHING_CREATED)
+def test_a_refused_new_note_after_an_unconfirmed_first_part_is_tried_again_at_once(queue, expiring, clock, answer):
+    job = fresh_job(queue, LONG)
+    expiring.lose_response_to = "up_1"
+    assert jobs.process(job) == "failed"
+    clock(minutes=11)
+    expiring.refuse_new = answer
+    assert jobs.process(job, force=True) in ("failed", "needs-login")
+    expiring.refuse_new = None
+    assert jobs.process(job, force=True) == "imported"
+    assert expiring.notes["up_2"] == LONG
+
+
+def live_meeting(queue, clock, monkeypatch, polls=None):
+    """Live mode on three transcribed lines and no new sound, in a meeting that ends after `polls` polls."""
+    path = make_job(queue, name="20261210-120000.recording")
+    meta = (path / "meta.json").read_text()
+    (path / "meta.json").unlink()
+    jobs.write_json(path / "state.json", {
+        "status": "live", "title": "Test (Estonian transcript)", "committed": live.available(path), "pending": SHORT,
+    })
+    elapsed = [0.0]
+
+    def sleep(seconds):
+        elapsed[0] += seconds
+        clock(seconds=seconds)
+        if polls and elapsed[0] == polls * live.POLL:
+            (path / "meta.json").write_text(meta)
+            path.rename(queue / "20261210-120000")
+    monkeypatch.setattr(live, "time", SimpleNamespace(sleep=sleep, monotonic=lambda: elapsed[0]))
+    return path
+
+
+@pytest.mark.parametrize("fault", UNCONFIRMED)
+def test_live_mode_that_never_gets_a_confirmation_makes_one_more_note(queue, flagging, clock, monkeypatch, fault):
+    path = live_meeting(queue, clock, monkeypatch)
+    setattr(flagging, fault, "every upload")
+    assert live.run(path) == "live", "given up after half an hour without new sound"
+    assert list(flagging.notes.values()) == [SHORT[:2], SHORT[:2]]
+
+
+@pytest.mark.parametrize("polls", [12, 90], ids=["ends while waiting", "goes on"])
+@pytest.mark.parametrize("fault", UNCONFIRMED)
+def test_live_mode_puts_the_whole_transcript_in_the_new_note(queue, flagging, clock, monkeypatch, fault, polls):
+    path = live_meeting(queue, clock, monkeypatch, polls)
+    setattr(flagging, fault, "up_1")
+    assert live.run(path) == "imported"
+    assert flagging.notes == {"up_1": SHORT[:2], "up_2": SHORT}
+
+
+def test_a_folder_renamed_before_the_first_part_is_sent_does_not_delay_it(queue, expiring, clock):
+    job = make_job(queue, name="20261210-120000.recording")
+    state = {"status": "live", "title": "Test (Estonian transcript)", "pending": SHORT[:]}
+    renamed = job.rename(queue / "20261210-120000")
+    with pytest.raises(FileNotFoundError):
+        jobs.send_lines(job, state, final=True)
+    jobs.send_lines(renamed, state, final=True)
+    assert expiring.notes == {"up_1": SHORT}
+
+
+@pytest.mark.parametrize("expired", [False, True], ids=["first note", "new note"])
+def test_a_folder_renamed_while_a_first_part_is_refused_does_not_delay_it(queue, expiring, clock, monkeypatch, expired):
+    job = make_job(queue, name="20261210-120000.recording")
+    renamed = queue / "20261210-120000"
+    state = {"status": "live", "title": "Test (Estonian transcript)", "pending": SHORT[:]}
+    if expired:
+        jobs.send_lines(job, state, final=False)
+        expiring.expired.add("up_1")
+
+    def refuse(tool, args, interactive=False):
+        if "source" not in args:
+            return expiring.call(tool, args)
+        job.rename(renamed)
+        raise granola.NotSent("network down")
+    with monkeypatch.context() as m:
+        m.setattr(granola, "call", refuse)
+        with pytest.raises((granola.NotSent, FileNotFoundError)):
+            jobs.send_lines(job, state, final=True)
+    jobs.send_lines(renamed, state, final=True)
+    assert list(expiring.notes.values())[-1] == SHORT
 
 
 def test_a_folder_renamed_during_the_restart_does_not_delay_the_new_note(queue, expiring):
