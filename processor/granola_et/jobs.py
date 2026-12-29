@@ -193,6 +193,7 @@ def _arrived_whole(job: Path, state: dict) -> bool:
         raise granola.ImportExpired("no answer for a day about an unconfirmed first part") from exc
     if not notes:
         log.info("%s: the unconfirmed first part did not reach Granola; sending it again", job.name)
+        state["unconfirmed"] = None
         return False
     if not whole:
         raise granola.ImportExpired("the first part arrived, but its upload_id is lost")

@@ -737,6 +737,20 @@ def test_a_first_part_that_created_nothing_is_tried_again_at_once(queue, expirin
     assert expiring.notes == {"up_1": lines}
 
 
+@pytest.mark.parametrize("answer", NOTHING_CREATED)
+def test_a_refused_resend_of_a_part_granola_does_not_have_is_tried_again_at_once(queue, expiring, clock, answer):
+    job = fresh_job(queue, SHORT)
+    expiring.refuse_new = ConnectionError("connection dropped")
+    assert jobs.process(job) == "failed"
+    clock(minutes=11)
+    expiring.refuse_new = answer
+    assert jobs.process(job, force=True) in ("failed", "needs-login")
+    expiring.refuse_new = None
+    expiring.lookup = ConnectionError("network down")
+    assert jobs.process(job, force=True) == "imported"
+    assert expiring.notes == {"up_1": SHORT}
+
+
 def test_a_first_part_that_never_reached_granola_is_tried_again_at_once(queue, flagging, clock):
     job = fresh_job(queue, SHORT)
     flagging.offline = ConnectionError("network down")
