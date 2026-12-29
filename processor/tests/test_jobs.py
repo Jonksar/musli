@@ -595,6 +595,22 @@ def test_a_first_part_lost_on_the_way_is_sent_after_ten_minutes(queue, expiring,
     assert expiring.notes == {"up_1": SHORT}
 
 
+def test_a_forced_attempt_during_the_wait_does_not_bring_the_next_one_forward(queue, expiring, clock):
+    job = fresh_job(queue, SHORT)
+    expiring.refuse_new = ConnectionError("connection dropped")
+    assert jobs.process(job) == "failed"
+    clock(minutes=10)
+    assert jobs.process(job) == "failed", "the second failure backs off for twenty minutes"
+    expiring.refuse_new = None
+    clock(minutes=1)
+    assert jobs.process(job, force=True) == "waiting"
+    clock(minutes=18)
+    assert jobs.process(job) == "waiting"
+    clock(minutes=1)
+    assert jobs.process(job) == "imported"
+    assert expiring.notes == {"up_1": SHORT}
+
+
 def test_first_parts_that_granola_does_not_have_are_sent_again_until_one_arrives(queue, expiring, clock):
     job = fresh_job(queue, LONG)
     expiring.refuse_new = ConnectionError("connection dropped")

@@ -329,8 +329,6 @@ def _process(job: Path, force: bool) -> str:
         log.info("%s: waiting for Granola sign-in", job.name)
         return "needs-login"
     except TooSoonToAsk:
-        state["next_attempt"] = (datetime.fromisoformat(state["unconfirmed"]["sent_at"]) + CONFIRM_AFTER).isoformat()
-        write_json(job / "state.json", state)
         return "waiting"
     except Exception as exc:
         attempts = state.get("attempts", 0) + 1
