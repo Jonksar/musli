@@ -135,12 +135,7 @@ def ensure_title(job: Path, state: dict) -> None:
 
 
 def job_started(job: Path) -> datetime:
-    """When the recording started. The folder name has no time zone, but it is all there is until the recording
-    ends, and after a crash."""
-    try:
-        return datetime.fromisoformat(read_json(job / "meta.json")["started_at"]).astimezone()
-    except (KeyError, ValueError):
-        return datetime.strptime(job_id(job), "%Y%m%d-%H%M%S").astimezone()
+    return datetime.strptime(job_id(job), "%Y%m%d-%H%M%S").astimezone()
 
 
 def send_lines(job: Path, state: dict, final: bool) -> None:
@@ -187,7 +182,7 @@ def _arrived_whole(job: Path, state: dict) -> bool:
     if waited < CONFIRM_AFTER:
         raise TooSoonToAsk("the first part was not confirmed; too soon to ask Granola for its note")
     try:
-        notes = granola.find_imports(state["title"], job_started(job))
+        notes = granola.find_imports(state["title"], datetime.fromisoformat(first["meeting_started_at"]))
         said = transcript.letters("\n".join(state["pending"]))
         whole = next((n for n in notes if first["whole"] and transcript.letters(granola.read_transcript(n)) >= said), None)
     except granola.NeedsLogin:
@@ -255,7 +250,9 @@ def _send_parts(job: Path, state: dict, final: bool) -> None:
         marked = first and not state.get("restarted_at")
         if marked:
             earlier = state.get("unconfirmed")
-            sending = {**state, "unconfirmed": {"sent_at": _now().isoformat(), "whole": last_part}}
+            sending = {**state, "unconfirmed": {
+                "sent_at": _now().isoformat(), "whole": last_part, "meeting_started_at": args["meeting_started_at"],
+            }}
             write_json(job / "state.json", sending)  # before the call, which this process may not survive
             state.update(sending)
         try:
@@ -356,6 +353,11 @@ def jobs() -> list[Path]:
 
 
 def _recorded_at(job: Path) -> datetime:
+    """When the recording started. One recovered after a crash has no started_at, only its folder name."""
+    try:
+        return datetime.fromisoformat(read_json(job / "meta.json")["started_at"])
+    except (KeyError, ValueError):
+        pass
     try:
         return job_started(job)
     except ValueError:  # last resort: every attempt rewrites state.json, which makes the folder look new
