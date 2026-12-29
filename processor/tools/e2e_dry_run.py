@@ -19,6 +19,7 @@ def main() -> None:
     src, out = Path(sys.argv[1]), Path(sys.argv[2])
     sent: list[dict] = []
     granola.find_title = lambda started, ended: None
+    granola.find_imports = lambda title, started: []
     granola.import_part = lambda args: sent.append(args) or {"outcome": "created", "upload_id": "dry"}
     with tempfile.TemporaryDirectory() as tmp:
         config.QUEUE = Path(tmp)

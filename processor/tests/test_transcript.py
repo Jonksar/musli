@@ -1,5 +1,5 @@
 from granola_et.asr import decide
-from granola_et.transcript import MIC, SYSTEM, Segment, chunk, clock, drop_echo, format_lines, merge
+from granola_et.transcript import MIC, SYSTEM, Segment, chunk, clock, drop_echo, format_lines, letters, merge
 
 
 def test_mic_echo_of_remote_speaker_is_dropped():
@@ -21,6 +21,12 @@ def test_merge_orders_by_time_and_formats_granola_lines():
         "System audio [00:00:03]: Esimene lause.",
         "Microphone [00:01:05]: Teine lause.",
     ]
+
+
+def test_letters_are_the_same_in_our_lines_and_in_granolas_transcript():
+    ours = "Microphone [00:00:01]: Tere, õhtust!\nMicrophone [00:00:04]: Alustame.\nSystem audio [00:00:09]: Jah."
+    granolas = "Microphone: Tere, õhtust! Alustame.\n\nSystem audio: Jah."
+    assert letters(ours) == letters(granolas) == len("TereõhtustAlustameJah")
 
 
 def test_clock_handles_hours():
