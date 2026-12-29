@@ -178,6 +178,9 @@ def _arrived_whole(job: Path, state: dict) -> bool:
     upload_id is lost, or Granola has not been able to tell for a day.
     """
     first = state["unconfirmed"]
+    upload_lost = granola.ImportExpired("the first part arrived, but its upload_id is lost")
+    if first.get("partial"):
+        raise upload_lost
     waited = _now() - datetime.fromisoformat(first["sent_at"])
     if waited < CONFIRM_AFTER:
         raise TooSoonToAsk("the first part was not confirmed; too soon to ask Granola for its note")
@@ -196,7 +199,8 @@ def _arrived_whole(job: Path, state: dict) -> bool:
         state["unconfirmed"] = None
         return False
     if not whole:
-        raise granola.ImportExpired("the first part arrived, but its upload_id is lost")
+        first["partial"] = True
+        raise upload_lost
     state.update(
         status="imported", outcome="found", note_url=f"https://notes.granola.ai/d/{whole}",
         parts_sent=1, sent=state["pending"], pending=[], unconfirmed=None,

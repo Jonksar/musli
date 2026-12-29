@@ -760,8 +760,9 @@ def test_a_first_part_that_never_reached_granola_is_tried_again_at_once(queue, f
     assert flagging.notes == {"up_1": SHORT}
 
 
+@pytest.mark.parametrize("lookup", [None, ConnectionError("network down")], ids=["lookup works", "lookup fails"])
 @pytest.mark.parametrize("answer", NOTHING_CREATED)
-def test_a_refused_new_note_after_an_unconfirmed_first_part_is_tried_again_at_once(queue, expiring, clock, answer):
+def test_a_refused_new_note_after_an_unconfirmed_first_part_is_tried_again_at_once(queue, expiring, clock, answer, lookup):
     job = fresh_job(queue, LONG)
     expiring.lose_response_to = "up_1"
     assert jobs.process(job) == "failed"
@@ -769,7 +770,9 @@ def test_a_refused_new_note_after_an_unconfirmed_first_part_is_tried_again_at_on
     expiring.refuse_new = answer
     assert jobs.process(job, force=True) in ("failed", "needs-login")
     expiring.refuse_new = None
+    expiring.lookup = lookup
     assert jobs.process(job, force=True) == "imported"
+    assert set(expiring.notes) == {"up_1", "up_2"}
     assert expiring.notes["up_2"] == LONG
 
 
