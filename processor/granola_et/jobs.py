@@ -135,7 +135,12 @@ def ensure_title(job: Path, state: dict) -> None:
 
 
 def job_started(job: Path) -> datetime:
-    return datetime.strptime(job_id(job), "%Y%m%d-%H%M%S").astimezone()
+    """When the recording started. The folder name has no time zone, but it is all there is until the recording
+    ends, and after a crash."""
+    try:
+        return datetime.fromisoformat(read_json(job / "meta.json")["started_at"]).astimezone()
+    except (KeyError, ValueError):
+        return datetime.strptime(job_id(job), "%Y%m%d-%H%M%S").astimezone()
 
 
 def send_lines(job: Path, state: dict, final: bool) -> None:
@@ -351,11 +356,6 @@ def jobs() -> list[Path]:
 
 
 def _recorded_at(job: Path) -> datetime:
-    """When the recording started. One recovered after a crash has no started_at, only its folder name."""
-    try:
-        return datetime.fromisoformat(read_json(job / "meta.json")["started_at"])
-    except (KeyError, ValueError):
-        pass
     try:
         return job_started(job)
     except ValueError:  # last resort: every attempt rewrites state.json, which makes the folder look new

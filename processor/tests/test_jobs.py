@@ -34,7 +34,7 @@ def make_job(queue, name="20261210-120000", seconds=3):
             w.setnchannels(1), w.setsampwidth(2), w.setframerate(16000)
             w.writeframes((rng.normal(0, 0.1, 16000 * seconds) * 32767).astype(np.int16).tobytes())
     (job / "meta.json").write_text(json.dumps({
-        "id": name, "started_at": "2026-12-10T12:00:00+01:00", "ended_at": "2026-12-10T12:30:00+01:00",
+        "id": name, "started_at": datetime(2026, 12, 10, 12).astimezone().isoformat(), "ended_at": "2026-12-10T12:30:00+01:00",
     }))
     return job
 
@@ -582,6 +582,20 @@ def test_a_note_with_the_same_title_from_another_start_time_is_not_taken_for_the
     clock(minutes=11)
     assert jobs.process(job) == "imported"
     assert expiring.notes == {"other": SHORT, "up_2": SHORT}
+
+
+def test_a_whole_transcript_is_recognised_after_the_time_zone_changes(queue, expiring, clock, monkeypatch, central_european_time):
+    job = fresh_job(queue, LONG[:1])
+    expiring.lose_response_to = "up_1"
+    assert jobs.process(job) == "failed"
+    assert expiring.headers["up_1"][1] == "2026-12-10T12:00:00+01:00"
+    with monkeypatch.context() as m:
+        m.setenv("TZ", "America/New_York")
+        time.tzset()
+        clock(minutes=11)
+        assert jobs.process(job) == "imported"
+    time.tzset()
+    assert set(expiring.notes) == {"up_1"}
 
 
 def test_a_first_part_lost_on_the_way_is_sent_after_ten_minutes(queue, expiring, clock):
