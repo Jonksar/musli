@@ -197,7 +197,12 @@ def _search(since: datetime, until: datetime) -> tuple[list[tuple[str, str, date
     })
     found = re.findall(r'<meeting id="([^"]+)" title="([^"]*)"[^>]*?created_at="([^"]+)"', text)
     count = re.search(r'<meetings_data [^>]*\bcount="(\d+)"', text)
-    complete = 'has_more="false"' in text and count is not None and int(count.group(1)) == len(found)
+    total = re.search(r'<pagination [^>]*\btotal_count="(\d+)"', text)
+    complete = (
+        'has_more="false"' in text and 'completion_status="incomplete"' not in text
+        and count is not None and int(count.group(1)) == len(found)
+        and (total is None or int(total.group(1)) == len(found))
+    )
     return [(note, html.unescape(title), datetime.fromisoformat(created)) for note, title, created in found], complete
 
 
@@ -225,7 +230,10 @@ def read_transcript(note: str) -> str:
     while offset is not None:
         page = json.loads(call("get_meeting_transcript", {"meeting_ids": [note], "offset": offset}))["meetings"][0]
         pages.append(page["transcript"] or "")
-        offset = page.get("next_offset")
+        following = page.get("next_offset")
+        if following is not None and following <= offset:
+            raise RuntimeError(f"Granola's transcript pages do not advance past {offset}")
+        offset = following
     return "".join(pages)
 
 

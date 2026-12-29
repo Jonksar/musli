@@ -659,6 +659,8 @@ CUT_SHORT = ('<pagination has_more="true" total_count="40" completion_status="in
 @pytest.mark.parametrize("answer", [
     ConnectionError("network down"), granola.NotSent("network down"), "Too many requests, try again later.", CUT_SHORT,
     '<pagination has_more="false" /><meetings_data count="1"><note title="in a new format" /></meetings_data>',
+    '<pagination has_more="false" total_count="1" completion_status="exhausted" /><meetings_data count="0"></meetings_data>',
+    '<pagination has_more="false" total_count="0" completion_status="incomplete" /><meetings_data count="0"></meetings_data>',
 ])
 def test_no_new_note_for_a_day_while_granola_cannot_say_what_it_has(queue, expiring, clock, answer):
     job = fresh_job(queue, SHORT)
@@ -672,6 +674,23 @@ def test_no_new_note_for_a_day_while_granola_cannot_say_what_it_has(queue, expir
     clock(hours=2)
     assert jobs.process(job, force=True) == "imported"
     assert expiring.notes["up_2"] == SHORT
+
+
+def test_transcript_pages_that_do_not_advance_are_no_answer(queue, expiring, clock, monkeypatch):
+    job = fresh_job(queue, SHORT)
+    expiring.lose_response_to = "up_1"
+    assert jobs.process(job) == "failed"
+    asked = []
+
+    def stuck(args):
+        if args["offset"] in asked:
+            pytest.fail("asked for the same page twice")
+        asked.append(args["offset"])
+        return json.dumps({"meetings": [{"transcript": "Microphone: sõna", "next_offset": args["offset"]}]})
+    monkeypatch.setattr(expiring, "transcript", stuck)
+    clock(minutes=11)
+    assert jobs.process(job) == "failed"
+    assert set(expiring.notes) == {"up_1"}
 
 
 def test_a_lookup_without_sign_in_asks_for_sign_in(queue, expiring, clock):
