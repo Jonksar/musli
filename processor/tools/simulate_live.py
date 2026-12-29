@@ -62,7 +62,8 @@ def main() -> None:
     jobs.setup_logging()
 
     with tempfile.TemporaryDirectory() as tmp:
-        sid = datetime.now().strftime("%Y%m%d-%H%M%S")
+        started = datetime.now().astimezone().replace(microsecond=0)
+        sid = started.strftime("%Y%m%d-%H%M%S")
         rec = Path(tmp) / f"{sid}.recording"
         rec.mkdir()
         if args.real_import:
@@ -85,7 +86,7 @@ def main() -> None:
         for f in files.values():
             f.close()
         audio_end = time.monotonic() - t0
-        meta = {"id": sid, "started_at": datetime.now().astimezone().isoformat(), "ended_at": datetime.now().astimezone().isoformat()}
+        meta = {"id": sid, "started_at": started.isoformat(), "ended_at": datetime.now().astimezone().isoformat()}
         (rec / "meta.json").write_text(json.dumps(meta))
         rec.rename(rec.with_name(sid))
         worker.join(timeout=900)
