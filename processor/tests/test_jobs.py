@@ -495,10 +495,14 @@ UNCONFIRMED = ["lose_response_to", "omit_upload_id_of", "break_after"]
 def test_an_unconfirmed_first_part_is_not_sent_again_at_once(queue, flagging, clock, fault):
     job = fresh_job(queue, LONG)
     setattr(flagging, fault, "up_1")
-    for _ in range(5):
-        assert jobs.process(job, force=True) == "failed"
+    assert jobs.process(job) == "failed"
+    for _ in range(4):
         clock(minutes=1)
+        assert jobs.process(job, force=True) == "waiting"
     assert set(flagging.notes) == {"up_1"}
+    clock(minutes=7)
+    assert jobs.process(job) == "imported", "forced attempts do not put off the lookup"
+    assert flagging.notes["up_2"] == LONG
 
 
 @pytest.mark.parametrize("fault", UNCONFIRMED)
@@ -518,7 +522,7 @@ def test_a_first_part_that_is_never_confirmed_makes_one_more_note_a_day(queue, e
     for hours, notes in [(0, 1), (1, 2), (22, 2), (3, 3), (20, 3), (5, 4)]:
         clock(hours=hours)
         for _ in range(3):
-            assert jobs.process(job, force=True) == "failed"
+            assert jobs.process(job, force=True) in ("failed", "waiting")
         assert len(expiring.notes) == notes
     expiring.lose_response_to = None
     clock(hours=25)
@@ -536,7 +540,7 @@ def test_a_process_killed_while_sending_does_not_make_a_second_note_when_it_rest
         m.setattr(granola, "call", killed)
         with pytest.raises(KeyboardInterrupt):
             jobs.process(job)
-    assert jobs.process(job, force=True) == "failed"
+    assert jobs.process(job, force=True) == "waiting"
     assert set(expiring.notes) == {"up_1"}
 
 
@@ -583,7 +587,7 @@ def test_a_first_part_lost_on_the_way_is_sent_after_ten_minutes(queue, expiring,
     expiring.refuse_new = ConnectionError("connection dropped")
     assert jobs.process(job) == "failed"
     expiring.refuse_new = None
-    assert jobs.process(job, force=True) == "failed"
+    assert jobs.process(job, force=True) == "waiting"
     clock(minutes=11)
     assert jobs.process(job, force=True) == "imported"
     assert expiring.notes == {"up_1": SHORT}
@@ -777,6 +781,25 @@ def test_a_folder_renamed_during_the_restart_does_not_delay_the_new_note(queue, 
         jobs.send_lines(job, state, final=True)
     jobs.send_lines(renamed, state, final=True)
     assert expiring.notes["up_2"] == lines
+
+
+def test_a_folder_renamed_once_the_restart_is_saved_does_not_delay_the_new_note(queue, expiring, monkeypatch):
+    job = make_job(queue, name="20261210-120000.recording")
+    renamed = queue / "20261210-120000"
+    state = {"status": "live", "title": "Test (Estonian transcript)", "pending": SHORT[:]}
+    jobs.send_lines(job, state, final=False)
+    expiring.expired.add("up_1")
+    write_json = jobs.write_json
+
+    def rename_after_restart(path, data):
+        write_json(path, data)
+        if data.get("restarted_at") and job.exists():
+            job.rename(renamed)
+    monkeypatch.setattr(jobs, "write_json", rename_after_restart)
+    with pytest.raises(FileNotFoundError):
+        jobs.send_lines(job, state, final=True)
+    jobs.send_lines(renamed, state, final=True)
+    assert expiring.notes == {"up_1": SHORT[:2], "up_2": SHORT}
 
 
 def test_live_import_that_expires_mid_meeting_continues_in_a_new_note(queue, expiring):

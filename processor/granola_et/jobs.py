@@ -26,6 +26,10 @@ CONFIRM_AFTER = timedelta(minutes=10)
 CREATED_NOTHING = (granola.NeedsLogin, granola.NotSent, granola.ImportRefused)
 
 
+class TooSoonToAsk(RuntimeError):
+    """An unconfirmed first part is younger than CONFIRM_AFTER, so nothing was tried."""
+
+
 def setup_logging() -> None:
     config.LOGS.mkdir(parents=True, exist_ok=True)
     logging.basicConfig(
@@ -176,7 +180,7 @@ def _arrived_whole(job: Path, state: dict) -> bool:
     first = state["unconfirmed"]
     waited = _now() - datetime.fromisoformat(first["sent_at"])
     if waited < CONFIRM_AFTER:
-        raise RuntimeError("the first part was not confirmed; too soon to ask Granola for its note")
+        raise TooSoonToAsk("the first part was not confirmed; too soon to ask Granola for its note")
     try:
         notes = granola.find_imports(state["title"], job_started(job))
         said = transcript.letters("\n".join(state["pending"]))
@@ -243,7 +247,8 @@ def _send_parts(job: Path, state: dict, final: bool) -> None:
             args["meeting_ended_at"] = state.get("ended_at") or local_iso()
         else:
             args["more_parts"] = True
-        if first:
+        marked = first and not state.get("restarted_at")
+        if marked:
             earlier = state.get("unconfirmed")
             sending = {**state, "unconfirmed": {"sent_at": _now().isoformat(), "whole": last_part}}
             write_json(job / "state.json", sending)  # before the call, which this process may not survive
@@ -251,7 +256,7 @@ def _send_parts(job: Path, state: dict, final: bool) -> None:
         try:
             result = granola.import_part(args)
         except CREATED_NOTHING:
-            if first:
+            if marked:
                 state["unconfirmed"] = earlier
                 save_after_failed_call(job, state)
             raise
@@ -323,6 +328,10 @@ def _process(job: Path, force: bool) -> str:
             write_json(job / "state.json", state)
         log.info("%s: waiting for Granola sign-in", job.name)
         return "needs-login"
+    except TooSoonToAsk:
+        state["next_attempt"] = (datetime.fromisoformat(state["unconfirmed"]["sent_at"]) + CONFIRM_AFTER).isoformat()
+        write_json(job / "state.json", state)
+        return "waiting"
     except Exception as exc:
         attempts = state.get("attempts", 0) + 1
         state["attempts"] = attempts
