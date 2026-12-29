@@ -226,7 +226,7 @@ def read_transcript(note: str) -> str:
         page = json.loads(call("get_meeting_transcript", {"meeting_ids": [note], "offset": offset}))["meetings"][0]
         pages.append(page["transcript"] or "")
         offset = page.get("next_offset")
-    return "\n".join(pages)
+    return "".join(pages)
 
 
 def import_part(args: dict) -> dict:

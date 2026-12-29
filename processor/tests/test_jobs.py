@@ -551,8 +551,10 @@ def test_a_whole_transcript_that_arrived_unconfirmed_is_not_imported_twice(queue
     assert not job.exists()
 
 
+@pytest.mark.parametrize("page", [1000, 23], ids=["one page", "pages that end inside a label"])
 @pytest.mark.parametrize("kept", [0, 9])
-def test_a_note_without_the_whole_transcript_does_not_count_as_the_import(queue, expiring, clock, kept):
+def test_a_note_without_the_whole_transcript_does_not_count_as_the_import(queue, expiring, clock, kept, page):
+    expiring.page = page
     lines = [f"Microphone [00:00:{i:02d}]: Jah." for i in range(10)]
     job = fresh_job(queue, lines)
     expiring.lose_response_to = "up_1"
@@ -561,6 +563,19 @@ def test_a_note_without_the_whole_transcript_does_not_count_as_the_import(queue,
     clock(minutes=11)
     assert jobs.process(job) == "imported"
     assert expiring.notes["up_2"] == lines
+
+
+def test_a_note_with_the_same_title_from_another_start_time_is_not_taken_for_the_import(queue, expiring, clock):
+    title = "Test (Estonian transcript)"
+    job = fresh_job(queue, SHORT, title)
+    expiring.headers["other"] = (title, (jobs.job_started(job) - timedelta(seconds=20)).isoformat())
+    expiring.notes["other"] = SHORT
+    expiring.refuse_new = ConnectionError("connection dropped")
+    assert jobs.process(job) == "failed"
+    expiring.refuse_new = None
+    clock(minutes=11)
+    assert jobs.process(job) == "imported"
+    assert expiring.notes == {"other": SHORT, "up_2": SHORT}
 
 
 def test_a_first_part_lost_on_the_way_is_sent_after_ten_minutes(queue, expiring, clock):
@@ -596,6 +611,7 @@ def test_a_note_left_by_an_expired_import_is_not_taken_for_the_new_one(queue, ex
         jobs.send_lines(job, state, final=True)
     expiring.refuse_new = None
     clock(hours=25)
+    expiring.lookup = granola.NeedsLogin("sign in")
     jobs.send_lines(job, state, final=True)
     assert expiring.notes == {"up_1": lines[:-1], "up_2": lines}
 
@@ -729,10 +745,25 @@ def test_a_folder_renamed_while_a_first_part_is_refused_does_not_delay_it(queue,
         raise granola.NotSent("network down")
     with monkeypatch.context() as m:
         m.setattr(granola, "call", refuse)
-        with pytest.raises((granola.NotSent, FileNotFoundError)):
+        with pytest.raises(granola.NotSent):
             jobs.send_lines(job, state, final=True)
-    jobs.send_lines(renamed, state, final=True)
+    jobs.send_lines(renamed, json.loads((renamed / "state.json").read_text()), final=True)
     assert list(expiring.notes.values())[-1] == SHORT
+
+
+def test_live_mode_goes_on_when_the_folder_is_renamed_while_sign_in_is_missing(queue, expiring, clock, monkeypatch):
+    path = live_meeting(queue, clock, monkeypatch)
+
+    def sign_in_missing_once(tool, args, interactive=False):
+        if path.exists():
+            (path / "meta.json").write_text('{"ended_at": "2026-12-10T12:30:00+01:00"}')
+            path.rename(queue / "20261210-120000")
+            raise granola.NeedsLogin("sign in")
+        return expiring.call(tool, args)
+    monkeypatch.setattr(granola, "call", sign_in_missing_once)
+    assert live.run(path) == "imported"
+    assert expiring.notes == {"up_1": SHORT}
+    assert not (queue / "20261210-120000").exists()
 
 
 def test_a_folder_renamed_during_the_restart_does_not_delay_the_new_note(queue, expiring):

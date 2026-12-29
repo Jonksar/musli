@@ -12,7 +12,7 @@ import logging
 import os
 import shutil
 import subprocess
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -57,6 +57,14 @@ def write_json(path: Path, data: dict) -> None:
 def job_id(path: Path) -> str:
     """The session id: the folder name without the `.recording` suffix it has while recording."""
     return path.name.removesuffix(".recording")
+
+
+def save_after_failed_call(job: Path, state: dict) -> None:
+    """Save the state in the job's folder, also when the capture app renamed it during the call."""
+    try:
+        write_json(job / "state.json", state)
+    except FileNotFoundError:
+        write_json(job.with_name(job_id(job)) / "state.json", state)
 
 
 def local_iso(value: str | None = None) -> str:
@@ -155,7 +163,7 @@ def send_lines(job: Path, state: dict, final: bool) -> None:
             if state["parts_sent"] == 0:
                 state.clear()
                 state.update(before)
-                write_json(job / "state.json", state)
+                save_after_failed_call(job, state)
             raise
 
 
@@ -245,8 +253,7 @@ def _send_parts(job: Path, state: dict, final: bool) -> None:
         except CREATED_NOTHING:
             if first:
                 state["unconfirmed"] = earlier
-                with suppress(FileNotFoundError):  # renamed during the call; the caller must see that nothing was made
-                    write_json(job / "state.json", state)
+                save_after_failed_call(job, state)
             raise
         if first:
             if not last_part and not result.get("upload_id"):
