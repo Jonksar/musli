@@ -104,6 +104,8 @@ def _run(path: Path) -> str:
                 jobs.notify("Estonian transcript is being written. Run `granola-et login` so it can reach Granola.")
                 state["notified_login"] = True
                 jobs.save_after_failed_call(job, state)
+        except jobs.TooSoonToAsk:
+            pass
         except Exception:
             log.exception("%s: live step failed; retrying", job.name)
         time.sleep(POLL)

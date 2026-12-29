@@ -499,8 +499,10 @@ def test_an_unconfirmed_first_part_is_not_sent_again_at_once(queue, flagging, cl
     for _ in range(4):
         clock(minutes=1)
         assert jobs.process(job, force=True) == "waiting"
+    clock(minutes=5, seconds=59)
+    assert jobs.process(job, force=True) == "waiting"
     assert set(flagging.notes) == {"up_1"}
-    clock(minutes=7)
+    clock(seconds=1)
     assert jobs.process(job) == "imported", "forced attempts do not put off the lookup"
     assert flagging.notes["up_2"] == LONG
 
@@ -721,6 +723,13 @@ def test_live_mode_puts_the_whole_transcript_in_the_new_note(queue, flagging, cl
     setattr(flagging, fault, "up_1")
     assert live.run(path) == "imported"
     assert flagging.notes == {"up_1": SHORT[:2], "up_2": SHORT}
+
+
+def test_live_mode_logs_a_lost_answer_once_and_not_the_wait_after_it(queue, expiring, clock, monkeypatch, caplog):
+    path = live_meeting(queue, clock, monkeypatch, polls=90)
+    expiring.lose_response_to = "up_1"
+    assert live.run(path) == "imported"
+    assert [r.exc_info[0] for r in caplog.records if r.levelname == "ERROR"] == [ConnectionError]
 
 
 def test_a_folder_renamed_before_the_first_part_is_sent_does_not_delay_it(queue, expiring, clock):
