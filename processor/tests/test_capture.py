@@ -14,9 +14,8 @@ from granola_et import audio
 @pytest.fixture(scope="module")
 def rate_harness(tmp_path_factory):
     executable = tmp_path_factory.mktemp("capture") / "rate_recovery"
-    sdk = subprocess.check_output(["xcrun", "--show-sdk-path"], text=True).strip()
     subprocess.run([
-        "clang", "-fobjc-arc", "-O2", "-Wall", "-isysroot", sdk, "-mmacosx-version-min=14.4",
+        "xcrun", "--sdk", "macosx", "clang", "-fobjc-arc", "-O2", "-Wall", "-mmacosx-version-min=14.4",
         "-framework", "Foundation", "-framework", "CoreAudio", "-framework", "AVFoundation",
         Path(__file__).with_name("rate_recovery.m"), "-o", executable,
     ], check=True)
@@ -34,6 +33,7 @@ def rate_harness(tmp_path_factory):
         (1.02, "tail-before tail-after tail-queued tail-untimed tail-old tail-old-after tail-old-sample-after"),
         (1.06, "tail-gap-pair tail-gap-pair-timeout tail-stale-pair-listener tail-stale-pair-timer"),
         (1.06, "tail-stale-pair-continuation-listener tail-stale-pair-continuation-timer"),
+        (1.06, "tail-stale-pair-failed-listener tail-stale-pair-failed-timer"),
         (1.08, "tail-gap-pair-timer tail-gap-pair-listener"), (45.02, "tail-gap-pair-bytes"),
         (1.04, "tail-failed-listener tail-gap tail-stale"), (0.11, "initial-tail-untimed"), (0.2, "initial-tail-reset"),
     ] for event in events.split()),

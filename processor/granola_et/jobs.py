@@ -105,7 +105,8 @@ def transcribe_job(job: Path, state: dict) -> None:
         if audio.ensure_readable(path):
             channels[name] = audio.load(path)
     if state.get("language") != "et":
-        verdict = asr.identify(channels) if "language" in state else asr.identify_recording(channels)
+        verdict = (asr.identify(channels) if "language" in state
+                   else asr.identify_recording(channels, early=state.get("probe_after", 0.0)))
         log.info("%s: language %s (%s)", job.name, verdict.language, verdict.reason)
         state.update(language=verdict.language, language_reason=verdict.reason)
         if verdict.language != "et":

@@ -77,7 +77,7 @@ def _run(path: Path) -> str:
         return now - last_growth > STALL
 
     next_check = asr.LANGUAGE_PROBE
-    defer_until = 0.0
+    defer_until = state.get("probe_after", 0.0)
     detections: asr.DetectionCache = {}
     while True:
         job = resolve(path)
@@ -99,13 +99,15 @@ def _run(path: Path) -> str:
                     if not final and end < min(defer_until, next_check):
                         break
                     decided = _decide_language(job, state, end, final and end == length, detections)
+                    defer_until = end + asr.PROBE_STEP if decided == "other" else 0.0
+                    if end < asr.LANGUAGE_PROBE and decided == "other":
+                        jobs.save_after_failed_call(job, {**state, "probe_after": defer_until})
+                    if end == next_check:
+                        next_check += asr.PROBE_STEP
                     if decided == "pending" or (not final and stalled(available(job))):
                         return state["status"]
                     if decided == "live":
                         break
-                    defer_until = end + asr.PROBE_STEP if decided == "other" else 0.0
-                    if end == next_check:
-                        next_check += asr.PROBE_STEP
             if state["status"] == "live" and final:
                 if meta.get("ended_at"):
                     state["ended_at"] = jobs.local_iso(meta["ended_at"])
@@ -181,12 +183,8 @@ def advance(job: Path, state: dict, *, stalled: Callable[[float], bool] | None =
             state["committed"] = cut
             write_json(job / "state.json", state)
         if batch_send:
-            last = not ready()
-            sent = batch_send(last)
-            if last:
-                return sent
-            continue
-        if send_error is None or time.monotonic() >= next_poll:
+            sent = batch_send(not ready())
+        elif send_error is None or time.monotonic() >= next_poll:
             previous_attempt = state.get("unconfirmed")
             try:
                 jobs.send_lines(job, state, final=final and not ready())
@@ -204,7 +202,7 @@ def advance(job: Path, state: dict, *, stalled: Callable[[float], bool] | None =
         if not ready():
             if send_error is not None:
                 raise send_error
-            return True
+            return sent if batch_send else True
         if isinstance(send_error, jobs.TooSoonToAsk):
             send_error = None
         elif send_error is not None and state.get("unconfirmed") and state["unconfirmed"] is not previous_attempt:

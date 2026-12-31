@@ -117,14 +117,15 @@ def test_sparse_audio_keeps_listening_then_skips_without_import(path, clock, not
     assert not clock.clips and not note and not job.exists()
 
 
-def play_live(path, clock, note, expected, polls, mic, system=None, *, final=False):
+def play_live(path, clock, note, expected, polls, mic, system=None, *, final=False, before_close=None):
     def playback():
         for end in polls:
+            clock.seconds = end
             recording(path, mic[:end * RATE], system[:end * RATE] if system is not None else None)
             if final and end == polls[-1]:
                 finalize(path)
             yield
-        assert note == expected[:1]
+        assert note == (before_close() if before_close else expected[:-1])
         yield finalize(path)
 
     clock.sleep.side_effect = playback()
@@ -132,12 +133,13 @@ def play_live(path, clock, note, expected, polls, mic, system=None, *, final=Fal
     assert live.run(path) == "imported" and note == expected
 
 
-@pytest.mark.parametrize(("opening", "handoff"), [(120, "on-time"), (300, "on-time"), (120, "jump"), (120, "final")])
-def test_live_note_keeps_both_languages_at_their_original_times(path, monkeypatch, clock, note, opening, handoff):
-    polls = range(opening, opening + 151, 30) if handoff == "on-time" else (120, 300)
+@pytest.mark.parametrize("handoff", ["on-time", "grid", "jump", "final", "restart", "process", "drain"])
+def test_live_note_keeps_both_languages_at_their_original_times(path, monkeypatch, clock, note, handoff):
+    opening = 300 if handoff == "grid" else 120
+    polls = range(opening, opening + 151, 30) if handoff in ("on-time", "grid") else (120, 300)
     mic = np.pad(speech(120, 10, english=True), (0, (polls[-1] - 120) * RATE))
     system = np.pad(speech(150, 10), (opening * RATE, 0))
-    if handoff != "on-time":
+    if handoff not in ("on-time", "grid"):
         system = np.concatenate([system, speech(30, english=True, duty=4)])
         assert asr.identify({"mic": mic, "system": system}).language == "other"
     expected = ["Microphone [00:00:10]: Hello", *lines(opening + 10, speaker=SYSTEM)]
@@ -149,7 +151,13 @@ def test_live_note_keeps_both_languages_at_their_original_times(path, monkeypatc
         return verdict
 
     monkeypatch.setattr(asr, "identify", check)
-    play_live(path, clock, note, expected, polls, mic, system, final=handoff == "final")
+    if resume := {"restart": live.run, "process": jobs.process, "drain": drain}.get(handoff):
+        clock.sleep.side_effect = KeyboardInterrupt
+        with pytest.raises(KeyboardInterrupt):
+            live.run(recording(path, mic[:opening * RATE], system[:opening * RATE]))
+        assert resume(finalize(recording(path, mic, system))) == "imported" and note == expected
+    else:
+        play_live(path, clock, note, expected, polls, mic, system, final=handoff == "final")
     assert checked == [(opening, {opening}, "other"), (polls[-1], {min(opening + 150, 300)}, "et")]
 
 
@@ -324,33 +332,25 @@ def test_unreadable_audio_releases_the_job_for_expiry(path, monkeypatch, clock, 
 def test_a_long_quiet_start_is_caught_up_without_waiting(path, clock, note, failure):
     mic = np.pad(speech(240, 10, 110, 161, 220), (700 * RATE, 0))
     expected = lines(710, 810, 861, 920) if failure else lines(710, 810, 861)
-    growth = iter([300, 600, 700, 880])
+    system = np.zeros_like(mic)
 
     def fail_upload(args):
-        recording(path, mic, np.zeros_like(mic))
+        recording(path, mic, system)
         granola.import_part.side_effect = None
         raise failure("first upload failed")
 
-    def grow(seconds):
-        end = next(growth, None)
-        if end:
-            clock.seconds = end
-            return recording(path, mic[:end * RATE], np.zeros(end * RATE))
+    def before_close():
         state = saved(path)
         assert live.available(path) - state["committed"] < 25
         if failure:
-            assert not note and state["pending"] == expected
+            assert state["pending"] == expected
             assert bool(state.get("unconfirmed")) == (failure is ConnectionError)
             granola.find_imports.assert_not_called()
             clock.seconds += 600
-        else:
-            assert note == expected[:-1]
-        finalize(path)
+        return [] if failure else expected[:-1]
 
     granola.import_part.side_effect = fail_upload if failure else None
-    clock.sleep = grow
-    grow(0)
-    assert live.run(path) == "imported" and note == expected
+    play_live(path, clock, note, expected, (300, 600, 700, 880), mic, system, before_close=before_close)
 
 
 @pytest.mark.parametrize("failure", ["lookup", "first", "later", "login"])

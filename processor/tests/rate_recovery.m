@@ -65,7 +65,7 @@ static OSStatus stopInput(AudioObjectID device, AudioDeviceIOProcID proc) {
 - (BOOL)start:(NSError **)error {
     [self setValuesForKeysWithDictionary:@{@"tap": @(Tap), @"aggregate": @(Aggregate)}];
     AVAudioFormat *tap = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:TapRate channels:1];
-    assert([self createIOProcWithFormat:*tap.streamDescription] == noErr);
+    assert([self createIOProcWithFormat:tap] == noErr);
     [self watchDefaultOutput];
     return YES;
 }
@@ -201,12 +201,14 @@ int main(int argc, const char **argv) {
             else dispatch_sync(ioQueue, first);
             nominal = [fault containsString:@"stale"] ? firstRate : timeout ? 0 : changedRate;
             if ([fault hasSuffix:@"stale-listener"]) { waitForRateRead(); nominal = changedRate; }
-            failRead = [fault containsString:@"failed"];
+            BOOL failed = [fault containsString:@"failed"];
+            failRead = failed;
             if (timer || [fault hasSuffix:@"stale"]) waitForRateRead();
             else if (between || settle || [fault hasSuffix:@"after"]) rateChanged(0, NULL);
+            if ([fault containsString:@"continuation"] || (stale && failed)) nominalOnly = YES;
+            if (between || group || stale) dispatch_sync(ioQueue, tone(inputBlock, changedRate, second, frame, NSMakeRange(count, tail ? 1 : blocksPerSecond - count), tail));
+            if (stale && failed) rateChanged(0, NULL);
             if (stale) nominal = changedRate;
-            if ([fault containsString:@"continuation"]) nominalOnly = YES;
-            if (between || group || stale) dispatch_sync(ioQueue, tone(inputBlock, nominal, second, frame, NSMakeRange(count, tail ? 1 : blocksPerSecond - count), tail));
             if (settle || timeout) {
                 [[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:2.2]];
                 nominal = settle ? firstRate : changedRate;

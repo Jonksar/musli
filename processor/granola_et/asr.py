@@ -77,17 +77,17 @@ def identify(channels: dict[str, np.ndarray], min_voiced: float = 60.0, *,
     return LanguageVerdict(lang, votes, f"{sum(1 for v in votes if v[0] == 'et')}/{len(votes)} windows Estonian")
 
 
-def identify_recording(channels: dict[str, np.ndarray]) -> LanguageVerdict:
+def identify_recording(channels: dict[str, np.ndarray], *, early: float = 0.0) -> LanguageVerdict:
     length = max((len(s) for s in channels.values()), default=0) / audio.RATE
-    if length <= LANGUAGE_PROBE:
+    if length <= LANGUAGE_PROBE and not 0 < early < length:
         return identify(channels)
     cache: DetectionCache = {}
-    for end in probe_ends(length):
+    for end in probe_ends(length, early=early):
         stop = round(end * audio.RATE)
-        start = stop - int(LANGUAGE_PROBE * audio.RATE)
+        start = max(0, stop - int(LANGUAGE_PROBE * audio.RATE))
         window = {name: samples[start:stop] for name, samples in channels.items()}
         verdict = identify(window, cache=cache, offset=start)
-        if verdict.language == "et":
+        if verdict.language == "et" or end == length <= LANGUAGE_PROBE:
             return verdict
     return identify(channels, cache=cache)
 

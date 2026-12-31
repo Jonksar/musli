@@ -201,6 +201,7 @@ static Float64 RoundedRate(double measured, Float64 nominal) {
 - (void)updateInputRate:(Float64)rate final:(BOOL)final {
     dispatch_async(_queue, ^{
         BOOL matches = fabs(rate - self->_cadenceRate) < rate * 0.005;
+        if (!final && !rate && self->_inputRate != self->_nominalRate) return;
         if (!final && rate && rate == self->_nominalRate && self->_inputRate && !matches) return;
         self->_fallbackRate = self->_inputRate ?: self->_fallbackRate;
         self->_rateChanged = !final && rate && (self->_rateChanged || rate != self->_nominalRate);
@@ -220,9 +221,9 @@ static Float64 RoundedRate(double measured, Float64 nominal) {
 
 // Safe to call from a realtime callback: copies, then writes on a serial queue.
 - (void)append:(AVAudioPCMBuffer *)buffer inputTime:(const AudioTimeStamp *)inputTime {
+    NSDate *now = [NSDate date];
     NSDate *cutoff = self.cutoff;
     if (!inputTime && cutoff) return;
-    NSDate *now = cutoff ?: NSDate.date;
     AVAudioPCMBuffer *copy = CopyBuffer(buffer, 0, buffer.frameLength);
     if (!copy) return;
     if (!inputTime) {
@@ -261,7 +262,7 @@ static Float64 RoundedRate(double measured, Float64 nominal) {
         chunk.fallback = self->_fallbackRate;
         chunk.buffer = copy;
         chunk.time = time;
-        chunk.end = now;
+        chunk.end = cutoff ?: now;
         [self->_pending addObject:chunk];
         if (self->_inputRate && !self->_cadenceRate && !self->_groupStart) return;
         self->_pendingBytes += copy.frameLength * copy.format.streamDescription->mBytesPerFrame * copy.audioBufferList->mNumberBuffers;
@@ -442,7 +443,8 @@ static NSError *CAError(NSString *what, OSStatus status) {
     UInt32 size = sizeof(asbd);
     st = AudioObjectGetPropertyData(_tap, &a, 0, NULL, &size, &asbd);
     if (st != noErr) { if (error) *error = CAError(@"read tap format", st); [self stop]; return NO; }
-    st = [self createIOProcWithFormat:asbd];
+    AVAudioFormat *format = [[AVAudioFormat alloc] initWithStreamDescription:&asbd];
+    st = [self createIOProcWithFormat:format];
     if (st != noErr) { if (error) *error = CAError(@"create IO proc", st); [self stop]; return NO; }
     st = AudioDeviceStart(_aggregate, _proc);
     if (st != noErr) { if (error) *error = CAError(@"start aggregate device", st); [self stop]; return NO; }
@@ -487,9 +489,8 @@ static NSError *CAError(NSString *what, OSStatus status) {
     return _lastRate = rate;
 }
 
-- (OSStatus)createIOProcWithFormat:(AudioStreamBasicDescription)tapFormat {
+- (OSStatus)createIOProcWithFormat:(AVAudioFormat *)format {
     AudioObjectPropertyAddress a = Addr(kAudioDevicePropertyNominalSampleRate);
-    AVAudioFormat *format = [[AVAudioFormat alloc] initWithStreamDescription:&tapFormat];
     if (!format) return kAudioDeviceUnsupportedFormatError;
     dispatch_source_t watch = _rateWatch = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
     _lastRate = -1;
