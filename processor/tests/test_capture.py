@@ -69,19 +69,23 @@ def test_unknown_audio_keeps_pitch_and_length(rate_harness, tmp_path, event, dur
         assert peak_frequency(marker) == pytest.approx(6500, abs=100)
 
 
-def test_pause_and_finalize_preserve_both_channels(rate_harness, tmp_path):
-    run = subprocess.run([rate_harness, "pause", tmp_path], check=True, timeout=5, capture_output=True)
+@pytest.mark.parametrize("scenario", ["pause", "pause-timestamped", "pause-recover"])
+def test_pause_and_finalize_preserve_both_channels(rate_harness, tmp_path, scenario):
+    run = subprocess.run([rate_harness, scenario, tmp_path], check=True, timeout=5, capture_output=True)
     folder, = tmp_path.iterdir()
     elapsed, stop = map(float, run.stderr.splitlines()[-1].split())
     meta = json.loads((folder / "meta.json").read_text())
     assert folder.suffix != ".recording" and -0.05 < stop - datetime.fromisoformat(meta["ended_at"]).timestamp() < 1
-    for channel, tones in {"mic": [6500, 4500], "system": [6500, 5500, 6500, 5500]}.items():
+    for channel, head in {"mic": [6500], "system": [6500, 5500]}.items():
+        tail = [3500, 6500, 5500]
+        if scenario == "pause":
+            tail = [4500] if channel == "mic" else [6500, 5500]
         samples = audio.load(folder / f"{channel}.wav")
         assert len(samples) / 16000 == pytest.approx(elapsed, abs=0.01)
-        width = len(tones) // 2 * 320
-        assert np.max(np.abs(samples[width + 80:-width - 80])) < 0.01
-        markers = np.concatenate((samples[:width], samples[-width:])).reshape(-1, 320)
-        assert [peak_frequency(pulse) for pulse in markers] == pytest.approx(tones, abs=100)
+        first, last = len(head) * 320, len(tail) * 320
+        assert np.max(np.abs(samples[first + 80:-last - 80])) < 0.01
+        markers = np.concatenate((samples[:first], samples[-last:])).reshape(-1, 320)
+        assert [peak_frequency(pulse) for pulse in markers] == pytest.approx(head + tail, abs=100)
 
 
 def peak_frequency(samples):

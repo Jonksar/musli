@@ -93,9 +93,11 @@ static void emit(AudioDeviceIOBlock input, UInt32 rate, UInt32 frames, UInt32 co
         for (UInt32 i = 0; i < frames; i++) {
             double t = (double)(n * frames + i) / rate;
             BOOL voiced = hz != Pulses || (t >= 0.1 && t < 0.3) || (t >= 0.6 && t < 0.8);
-            pcm.floatChannelData[0][i] = voiced ? 0.5 * sin(2 * M_PI * (hz == Pulses ? 6500 : hz) * t) : 0;
+            double frequency = hz == Pulses ? 6500 : hz;
+            if (mic && time.mFlags && t >= 0.02) frequency = 4500;
+            pcm.floatChannelData[0][i] = voiced ? 0.5 * sin(2 * M_PI * frequency * t) : 0;
         }
-        [mic append:pcm system:NO];
+        [mic append:pcm system:NO hostTime:(time.mFlags & kAudioTimeStampHostTimeValid) ? time.mHostTime : 0];
         if (input) {
             input(&NoTimestamp, pcm.audioBufferList, time.mFlags ? &time : NULL, pcm.mutableAudioBufferList, &NoTimestamp);
             time.mSampleTime += frames;
@@ -108,25 +110,37 @@ static void sendTone(UInt32 rate, UInt32 count, int hz, AudioTimeStamp time, dou
     dispatch_sync(ioQueue, ^{ emit(inputBlock, rate, rate / 50, count, hz, time, hostStep); });
 }
 
-static void waitForRateRead(void) {
+static void refreshRate(BOOL timer, BOOL fail) {
+    failRead = fail;
+    if (!timer) { rateChanged(0, NULL); return; }
     unsigned before = reads;
     for (int i = 0; i < 250 && reads == before; i++)
         [[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.02]];
     assert(reads > before);
 }
 
-static int pauseTest(NSURL *url) {
+static int pauseTest(NSURL *url, NSString *scenario) {
     Session *session = [[SyntheticSession alloc] initWithQueue:url error:NULL];
     mic = [session valueForKey:@"mic"];
     for (int pass = 0; pass < 2; pass++) {
+        BOOL timedTail = pass && ![scenario isEqual:@"pause"];
         nominal = 24000;
-        failRead = !pass;
+        failRead = !pass || [scenario isEqual:@"pause-recover"];
         [session resume];
-        if (pass) nominal = 48000;
-        emit(nil, 24000, 480, 1, pass ? 4500 : 6500, NoTimestamp, 0);
+        if (pass && ![scenario isEqual:@"pause-recover"]) nominal = 48000;
+        if (!timedTail) emit(nil, 24000, 480, 1, pass ? 4500 : 6500, NoTimestamp, 0);
         finalInput = ^{
-            emit(inputBlock, 24000, 480, 1, 6500, NoTimestamp, 0);
-            emit(inputBlock, 24000, 480, 1, 5500, NoTimestamp, 0);
+            AudioTimeStamp time = {.mFlags = timedTail ? kAudioTimeStampHostTimeValid : 0};
+            if (timedTail) {
+                time.mHostTime = mic.cutoffHostTime - [AVAudioTime hostTimeForSeconds:0.06];
+                emit(inputBlock, 24000, 480, 1, 3500, time, 0);
+                time.mHostTime += [AVAudioTime hostTimeForSeconds:0.02];
+            }
+            emit(inputBlock, 24000, 480, 1, 6500, time, 0);
+            time.mHostTime += [AVAudioTime hostTimeForSeconds:0.02];
+            emit(inputBlock, 24000, timedTail ? 960 : 480, 1, 5500, time, 0);
+            time.mHostTime += [AVAudioTime hostTimeForSeconds:0.04];
+            if (timedTail) emit(inputBlock, 24000, 480, 1, 4500, time, 0);
         };
         micStopped = dispatch_semaphore_create(0);
         dispatch_async([session valueForKeyPath:@"system.queue"], ^{
@@ -142,58 +156,41 @@ static int pauseTest(NSURL *url) {
     return [session finalizeWithReason:@"test"] ? 0 : 1;
 }
 
-static void sendMarker(NSString *event, UInt32 rate) {
+static void recovery(NSString *event, UInt32 firstRate) {
+    BOOL unchanged = [event isEqual:@"recover-unchanged"];
+    if (firstRate) refreshRate(NO, YES);
+    UInt32 rate = [event hasPrefix:@"fallback"] || unchanged ? (firstRate ?: TapRate) : nominal;
     if ([event isEqual:@"fallback-size"])
         dispatch_sync(ioQueue, ^{ emit(inputBlock, rate, 1048576, 1, 6500, NoTimestamp, 0); });
     else sendTone(rate, 5, 6500, NoTimestamp, 0);
     if ([event isEqual:@"fallback-time"]) [NSThread sleepForTimeInterval:2.2];
-}
-
-static void startup(NSString *event) {
-    sendMarker(event, [event hasPrefix:@"fallback"] ? TapRate : 24000);
-    nominal = [event isEqual:@"fallback-stop"] ? 0 : 24000;
-    if ([event isEqual:@"recover-listener"]) {
-        rateChanged(0, NULL);
-        nominal = 48000;
-    } else if ([event isEqual:@"recover-timer"]) {
-        waitForRateRead();
-        nominal = 48000;
+    if ([event isEqual:@"fallback-stop"]) {
+        if (firstRate) failRead = YES;
+        else nominal = 0;
+    } else if (unchanged || [event isEqual:@"recover-listener"] || [event isEqual:@"recover-timer"]) {
+        nominal = rate;
+        refreshRate([event hasSuffix:@"timer"], NO);
+        nominal = rate == 24000 ? 48000 : 24000;
     }
 }
 
 static void transition(NSString *event, UInt32 firstRate) {
-    UInt32 rate = firstRate == 48000 ? 24000 : 48000;
-    sendTone(firstRate, 50, Pulses, NoTimestamp, 0);
+    UInt32 rate = firstRate == 24000 ? 48000 : 24000;
+    if (firstRate) sendTone(firstRate, 50, Pulses, NoTimestamp, 0);
     nominal = rate;
-    BOOL fallback = [event hasPrefix:@"fallback"];
-    BOOL unchanged = [event isEqual:@"recover-unchanged"];
-    if (fallback || [event hasPrefix:@"recover-"]) {
-        if (unchanged) nominal = firstRate;
-        failRead = YES;
-        rateChanged(0, NULL);
-        sendMarker(event, fallback || unchanged ? firstRate : rate);
-        if (unchanged) {
-            rateChanged(0, NULL);
-            nominal = rate;
-        }
-        failRead = [event isEqual:@"fallback-stop"];
+    if ([event hasPrefix:@"fallback-"] || [event hasPrefix:@"recover-"]) {
+        recovery(event, firstRate);
         return;
     }
     BOOL timer = [event hasSuffix:@"timer"];
     BOOL transient = [event hasPrefix:@"failed-"];
     if (transient) {
-        failRead = YES;
-        if (timer) waitForRateRead();
-        else rateChanged(0, NULL);
+        refreshRate(timer, YES);
         AudioTimeStamp stale = {.mSampleTime = 0, .mHostTime = 1, .mFlags = kAudioTimeStampSampleHostTimeValid};
         sendTone(rate, 1, 6500, stale, 0);
-        if (!timer) {
-            failRead = YES;
-            rateChanged(0, NULL);
-        }
+        if (!timer) refreshRate(NO, YES);
     }
-    if (timer) waitForRateRead();
-    else rateChanged(0, NULL);
+    refreshRate(timer, NO);
     sendTone(rate, 50, Pulses, NoTimestamp, 0);
     if (transient) {
         nominal = firstRate;
@@ -220,7 +217,7 @@ int main(int argc, const char **argv) {
         assert(argc == 3);
         NSURL *url = [NSURL fileURLWithPath:@(argv[2])];
         NSString *fault = @(argv[1]);
-        if ([fault isEqual:@"pause"]) return pauseTest(url);
+        if ([fault hasPrefix:@"pause"]) return pauseTest(url, fault);
         NSDate *origin = [NSDate dateWithTimeIntervalSinceNow:30];
         WavWriter *writer = [[WavWriter alloc] initWithURL:url origin:origin error:NULL];
         assert(writer);
@@ -244,8 +241,7 @@ int main(int argc, const char **argv) {
         staleOutput(0, NULL);
         dispatch_sync(ioQueue, ^{ emit(staleInput, 48000, 960, 1, 4500, NoTimestamp, 0); });
         assert(reads == before);
-        if (up || down) transition(event, nominal);
-        else startup(event);
+        transition(event, up || down ? nominal : 0);
         [capture stop];
         assert(!rateChanged && !outputChanged);
         [writer closeAt:NSDate.date];

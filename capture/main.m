@@ -5,6 +5,7 @@
 #import <CoreAudio/CATapDescription.h>
 #import <CoreAudio/CoreAudio.h>
 #import <Foundation/Foundation.h>
+#import <mach/mach_time.h>
 
 static NSString *const kGranolaBundlePrefix = @"com.granola.app";
 static const double kRate = 16000;
@@ -112,6 +113,7 @@ static NSString *DefaultOutputUID(void) {
 @property AVAudioPCMBuffer *buffer;
 @property NSDate *end;
 @property Float64 rate;
+@property NSTimeInterval beforeCutoff;
 @end
 @implementation InputChunk @end
 
@@ -119,8 +121,9 @@ static NSString *DefaultOutputUID(void) {
 // half a second (pauses, device switches, dropouts) are filled with silence.
 @interface WavWriter : NSObject
 @property NSDate *cutoff;
+@property UInt64 cutoffHostTime;
 - (instancetype)initWithURL:(NSURL *)url origin:(NSDate *)origin error:(NSError **)error;
-- (void)append:(AVAudioPCMBuffer *)buffer system:(BOOL)system;
+- (void)append:(AVAudioPCMBuffer *)buffer system:(BOOL)system hostTime:(UInt64)start;
 - (void)updateInputRate:(Float64)rate final:(BOOL)final;
 - (void)closeAt:(NSDate *)end;
 @end
@@ -173,14 +176,25 @@ static AVAudioPCMBuffer *CopyBuffer(AVAudioPCMBuffer *b, AVAudioFrameCount start
 }
 
 - (void)writePending:(NSDate *)cutoff {
+    NSDate *end = cutoff;
     for (InputChunk *chunk in _pending.reverseObjectEnumerator) {
         if (!chunk.end && !cutoff) return;
         if (!chunk.rate) chunk.rate = _lastGoodRate ?: chunk.buffer.format.sampleRate;
         if (chunk.end) continue;
-        chunk.end = cutoff;
-        cutoff = [cutoff dateByAddingTimeInterval:-(chunk.buffer.frameLength / chunk.rate)];
+        if (chunk.beforeCutoff) {
+            chunk.buffer.frameLength = MIN(chunk.buffer.frameLength, llround(chunk.beforeCutoff * chunk.rate));
+            end = [end earlierDate:[cutoff dateByAddingTimeInterval:chunk.buffer.frameLength / chunk.rate - chunk.beforeCutoff]];
+        }
+        chunk.end = end;
+        end = [end dateByAddingTimeInterval:-(chunk.buffer.frameLength / chunk.rate)];
     }
     for (InputChunk *chunk in _pending) {
+        if (chunk.beforeCutoff) {
+            int64_t room = llround(([chunk.end timeIntervalSinceDate:_origin] - _written / kRate) * chunk.rate);
+            if (room <= 0) continue;
+            if (room < chunk.buffer.frameLength) chunk.buffer = CopyBuffer(chunk.buffer, chunk.buffer.frameLength - room, room);
+        }
+        if (!chunk.buffer.frameLength) continue;
         [self write:chunk.buffer atRate:chunk.rate endingAt:chunk.end];
     }
     [_pending removeAllObjects];
@@ -202,10 +216,11 @@ static AVAudioPCMBuffer *CopyBuffer(AVAudioPCMBuffer *b, AVAudioFrameCount start
 }
 
 // Safe to call from a realtime callback: copies, then writes on a serial queue.
-- (void)append:(AVAudioPCMBuffer *)buffer system:(BOOL)system {
+- (void)append:(AVAudioPCMBuffer *)buffer system:(BOOL)system hostTime:(UInt64)start {
     NSDate *now = [NSDate date];
     NSDate *cutoff = self.cutoff;
-    if (!system && cutoff) return;
+    UInt64 stop = cutoff ? self.cutoffHostTime : 0;
+    if (cutoff && (start ? start >= stop : !system)) return;
     AVAudioPCMBuffer *copy = CopyBuffer(buffer, 0, buffer.frameLength);
     if (!copy) return;
     dispatch_async(_queue, ^{
@@ -218,7 +233,9 @@ static AVAudioPCMBuffer *CopyBuffer(AVAudioPCMBuffer *b, AVAudioFrameCount start
         chunk.rate = rate;
         chunk.buffer = copy;
         chunk.end = cutoff ? nil : now;
+        if (cutoff && start) chunk.beforeCutoff = [AVAudioTime secondsForHostTime:stop - start];
         [self->_pending addObject:chunk];
+        if (!system) [self writePending:cutoff];
         if (cutoff) return;
         self->_pendingBytes += copy.frameLength * copy.format.streamDescription->mBytesPerFrame * copy.audioBufferList->mNumberBuffers;
         if (self->_pendingBytes >= 4 * 1024 * 1024) [self writePending:nil];
@@ -325,7 +342,7 @@ static NSError *CAError(NSString *what, OSStatus status) {
     }
     WavWriter *writer = _writer;
     [input installTapOnBus:0 bufferSize:4096 format:format block:^(AVAudioPCMBuffer *buffer, AVAudioTime *when) {
-        [writer append:buffer system:NO];
+        [writer append:buffer system:NO hostTime:when.hostTimeValid ? when.hostTime : 0];
     }];
     [engine prepare];
     if (![engine startAndReturnError:error]) return NO;
@@ -472,7 +489,7 @@ static NSError *CAError(NSString *what, OSStatus status) {
     return AudioDeviceCreateIOProcIDWithBlock(&_proc, _aggregate, ioQueue, ^(const AudioTimeStamp *now, const AudioBufferList *input, const AudioTimeStamp *inTime, AudioBufferList *output, const AudioTimeStamp *outTime) {
         if (dispatch_source_testcancel(watch)) return;
         AVAudioPCMBuffer *buf = [[AVAudioPCMBuffer alloc] initWithPCMFormat:format bufferListNoCopy:input deallocator:nil];
-        if (buf) [writer append:buf system:YES];
+        if (buf) [writer append:buf system:YES hostTime:inTime && (inTime->mFlags & kAudioTimeStampHostTimeValid) ? inTime->mHostTime : 0];
     });
 }
 
@@ -558,6 +575,7 @@ static NSError *CAError(NSString *what, OSStatus status) {
 }
 
 - (NSDate *)pause {
+    _system.cutoffHostTime = _mic.cutoffHostTime = mach_absolute_time();
     NSDate *end = _system.cutoff = _mic.cutoff = NSDate.date;
     if (!_capturing) return end;
     _captured += [end timeIntervalSinceDate:_captureStart];
