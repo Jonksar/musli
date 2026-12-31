@@ -24,11 +24,13 @@ def rate_harness(tmp_path_factory):
 @pytest.mark.parametrize(("fault", "seconds"), [
     ("nominal", 3), ("initial", 2), ("down", 3), ("up", 3), ("registration", 3), ("stop", 2),
     ("initial-untimed", 2), ("down-untimed", 3), ("up-untimed", 3), ("stop-untimed", 2),
-    ("return", 3), ("registration-return", 3), ("registration-untimed", 2), ("stop-fallback-untimed", 2),
-    ("down-listener", 2), ("up-listener", 2), ("down-timer", 2), ("up-timer", 2),
-    ("down-tail-before", 1), ("up-tail-before", 1), ("down-tail-after", 1), ("up-tail-after", 1),
-    ("down-tail-queued", 1), ("up-tail-queued", 1), ("down-tail-untimed", 1), ("up-tail-untimed", 1),
-    ("down-tail-settle", 1),
+    ("return", 3), ("registration-return", 3), ("stop-fallback-untimed", 2),
+    ("registration-untimed", 3), ("up-registration-untimed", 3),
+    ("down-recover", 3), ("up-recover", 3), ("down-tail-settle", 1),
+    *[(f"{direction}-{event}", 2) for direction in ("down", "up")
+      for event in ("listener", "timer", "untimed-listener", "untimed-timer", "untimed-failed-listener")],
+    *[(f"{direction}-tail-{event}", 1) for direction in ("down", "up")
+      for event in ("before", "after", "queued", "untimed", "old", "old-after")],
 ])
 def test_aggregate_rate_preserves_tone_and_timing(rate_harness, tmp_path, fault, seconds):
     wav = tmp_path / "tone.wav"

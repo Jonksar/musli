@@ -136,7 +136,7 @@ static NSString *DefaultOutputUID(void) {
     AVAudioFormat *_converterSource;
     NSMutableArray<InputChunk *> *_pending;
     NSUInteger _pendingBytes;
-    Float64 _inputRate, _nominalRate, _fallbackRate, _pendingRate, _pendingNominalRate;
+    Float64 _inputRate, _fallbackRate, _pendingRate, _cadenceRate;
     BOOL _rateRefreshed, _closed;
 }
 
@@ -198,12 +198,17 @@ static Float64 MeasuredInputRate(AVAudioPCMBuffer *buffer, AudioTimeStamp start,
     }
     [_pending removeAllObjects];
     _pendingBytes = 0;
+    _cadenceRate = 0;
 }
 
 - (void)updateInputRate:(Float64)rate {
     dispatch_async(_queue, ^{
         if (self->_inputRate) self->_fallbackRate = self->_inputRate;
-        if (rate) self->_nominalRate = rate;
+        if (rate && self->_pending.count) {
+            if (!self->_pendingRate) [self writePendingAtRate:rate];
+            else if (fabs(rate - self->_cadenceRate) < rate * 0.005) self->_pendingRate = rate;
+            self->_cadenceRate = 0;
+        }
         self->_inputRate = rate;
         self->_rateRefreshed = YES;
     });
@@ -222,42 +227,43 @@ static Float64 MeasuredInputRate(AVAudioPCMBuffer *buffer, AudioTimeStamp start,
     dispatch_async(_queue, ^{
         InputChunk *previous = self->_pending.lastObject;
         if (previous) {
-            Float64 measured = MeasuredInputRate(previous.buffer, previous.time, time, self->_pendingRate ?: self->_inputRate);
+            Float64 measured = MeasuredInputRate(previous.buffer, previous.time, time, self->_pendingRate);
             if (measured && !self->_rateRefreshed) self->_inputRate = measured;
-            Float64 rate = measured ?: self->_pendingRate ?: self->_inputRate;
-            if (rate) [self writePendingAtRate:rate];
+            Float64 rate = measured ?: self->_pendingRate;
+            AVAudioFrameCount frames = previous.buffer.frameLength;
+            if (measured || (rate && !self->_cadenceRate)) {
+                [self writePendingAtRate:rate];
+                if (frames && frames != copy.frameLength && rate == self->_inputRate)
+                    self->_cadenceRate = rate * copy.frameLength / frames;
+            }
         }
-        self->_pendingRate = self->_inputRate;
-        self->_pendingNominalRate = self->_nominalRate;
+        if (!self->_pending.count) self->_pendingRate = self->_inputRate;
         self->_rateRefreshed = NO;
         InputChunk *chunk = [InputChunk new];
         chunk.buffer = copy;
         chunk.time = time;
         chunk.end = now;
         [self->_pending addObject:chunk];
-        if (self->_inputRate) return;
+        if (self->_inputRate && !self->_cadenceRate) return;
         const AudioBufferList *list = copy.audioBufferList;
         for (UInt32 i = 0; i < list->mNumberBuffers; i++) self->_pendingBytes += list->mBuffers[i].mDataByteSize;
         if (self->_pendingBytes >= 4 * 1024 * 1024) {
-            [self writePendingAtRate:self->_fallbackRate];
+            [self writePendingAtRate:self->_pendingRate ?: self->_fallbackRate];
         } else if (self->_pending.count == 1) {
             __weak InputChunk *first = chunk;
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), self->_queue, ^{
                 if (first && first == self->_pending.firstObject)
-                    [self writePendingAtRate:self->_inputRate ?: self->_fallbackRate];
+                    [self writePendingAtRate:self->_pendingRate ?: self->_fallbackRate];
             });
         }
     });
 }
 
 - (void)flushInputAtRate:(Float64)rate {
+    [self updateInputRate:rate];
     dispatch_sync(_queue, ^{
-        Float64 nominal = rate ?: self->_nominalRate;
-        Float64 pending = self->_pendingRate;
-        if (nominal && nominal != self->_pendingNominalRate) pending = nominal;
-        [self writePendingAtRate:pending ?: rate ?: self->_inputRate ?: self->_fallbackRate];
-        self->_inputRate = self->_nominalRate = self->_fallbackRate = 0;
-        self->_rateRefreshed = NO;
+        [self writePendingAtRate:self->_pendingRate ?: self->_fallbackRate];
+        self->_inputRate = self->_fallbackRate = 0;
     });
 }
 
@@ -593,7 +599,7 @@ static NSError *CAError(NSString *what, OSStatus status) {
 
 - (void)pause {
     if (!_capturing) return;
-    for (id<CaptureSource> s in _sources) [s stop];
+    for (id<CaptureSource> s in _sources.reverseObjectEnumerator) [s stop];
     [_sources removeAllObjects];
     _capturing = NO;
     _captured += [[NSDate date] timeIntervalSinceDate:_captureStart];

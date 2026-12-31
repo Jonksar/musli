@@ -6,7 +6,7 @@
 enum { Tap = 11, Aggregate = 22, TapRate = 44100 };
 static Float64 nominal;
 static BOOL failRead, failRegistration, nominalOnly, lastTimed;
-static unsigned reads;
+static unsigned reads, blocksPerSecond;
 static AudioObjectPropertyListenerBlock rateChanged, outputChanged;
 static dispatch_queue_t ioQueue;
 static AudioDeviceIOBlock inputBlock;
@@ -80,7 +80,7 @@ static OSStatus stopInput(AudioObjectID device, AudioDeviceIOProcID proc) {
 static dispatch_block_t tone(AudioDeviceIOBlock input, UInt32 rate, int second, UInt32 frame, NSRange blocks, BOOL marker) {
     return ^{
         AVAudioFormat *format = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:TapRate channels:1];
-        UInt32 frames = rate / 50;
+        UInt32 frames = rate / blocksPerSecond;
         AVAudioPCMBuffer *pcm = [[AVAudioPCMBuffer alloc] initWithPCMFormat:format frameCapacity:frames];
         pcm.frameLength = frames;
         AudioTimeStamp now = {0};
@@ -91,9 +91,9 @@ static dispatch_block_t tone(AudioDeviceIOBlock input, UInt32 rate, int second, 
                 pcm.floatChannelData[0][i] = voiced ? 0.5 * sin(2 * M_PI * 6500 * t) : 0;
             }
             AudioTimeStamp time = { .mFlags = kAudioTimeStampSampleTimeValid | kAudioTimeStampHostTimeValid,
-                .mSampleTime = frame + n * frames, .mHostTime = [AVAudioTime hostTimeForSeconds:1 + second + n * 0.02] };
+                .mSampleTime = frame + n * frames, .mHostTime = [AVAudioTime hostTimeForSeconds:1 + second + (double)n / blocksPerSecond] };
             if (n == 12) time.mFlags = kAudioTimeStampHostTimeValid;
-            if (nominalOnly || n == 3 || (n == 49 && !lastTimed)) time.mFlags = 0;
+            if (nominalOnly || n == 3 || (n + 1 == blocksPerSecond && !lastTimed)) time.mFlags = 0;
             if (n == 20) time.mSampleTime += frames;
             if (n == 12 || n == 20) time.mHostTime += [AVAudioTime hostTimeForSeconds:0.02];
             input(&now, pcm.audioBufferList, &time, pcm.mutableAudioBufferList, &now);
@@ -126,28 +126,32 @@ int main(int argc, const char **argv) {
         assert(!rateChanged && !outputChanged);
 
         BOOL initial = [fault hasPrefix:@"initial"], up = [fault hasPrefix:@"up"];
-        BOOL stop = [fault hasPrefix:@"stop"], returning = [fault hasSuffix:@"return"];
+        BOOL stop = [fault hasPrefix:@"stop"], recover = [fault hasSuffix:@"recover"];
         BOOL timer = [fault hasSuffix:@"timer"], tail = [fault containsString:@"tail"];
         BOOL between = timer || [fault hasSuffix:@"listener"];
         BOOL split = tail || between;
         BOOL settle = [fault hasSuffix:@"settle"];
         lastTimed = settle;
         BOOL fallback = [fault isEqual:@"stop-fallback-untimed"];
-        nominalOnly = [fault isEqual:@"nominal"] || [fault hasSuffix:@"untimed"];
+        nominalOnly = [fault isEqual:@"nominal"] || [fault containsString:@"untimed"] || recover;
         failRead = initial;
-        failRegistration = [fault hasPrefix:@"registration"];
-        nominal = initial || up ? 24000 : 48000;
+        failRegistration = [fault containsString:@"registration"];
+        UInt32 firstRate = initial || up ? 24000 : 48000;
+        nominal = firstRate;
         unsigned before = reads;
         [capture prepare];
         assert(reads == before + 1 && !failRead);
-        NSRange fullSecond = NSMakeRange(0, 50);
+        blocksPerSecond = between && nominalOnly ? 40 : 50;
+        NSRange fullSecond = NSMakeRange(0, blocksPerSecond);
         int second = 0;
         UInt32 frame = 0;
         if (!initial) {
             dispatch_sync(ioQueue, tone(inputBlock, nominal, second++, frame, fullSecond, NO));
             frame += nominal;
         }
-        nominal = up || fallback ? 48000 : 24000;
+        BOOL oldTail = [fault containsString:@"-old"];
+        UInt32 changedRate = up || fallback ? 48000 : 24000;
+        if (!oldTail) nominal = changedRate;
         if (settle || (!split && !initial && !failRegistration)) {
             failRead = ![fault isEqual:@"nominal"];
             rateChanged(0, NULL);
@@ -157,19 +161,23 @@ int main(int argc, const char **argv) {
             dispatch_block_t first = tone(inputBlock, nominal, second, frame, NSMakeRange(0, 1), tail);
             if ([fault hasSuffix:@"queued"]) finalInput = first;
             else dispatch_sync(ioQueue, first);
+            nominal = changedRate;
+            failRead = [fault containsString:@"failed"];
             if (timer) waitForRateRead();
             else if (between || settle || [fault hasSuffix:@"after"]) rateChanged(0, NULL);
-            if (between) dispatch_sync(ioQueue, tone(inputBlock, nominal, second, frame, NSMakeRange(1, 49), NO));
+            if (between) dispatch_sync(ioQueue, tone(inputBlock, nominal, second, frame, NSMakeRange(1, blocksPerSecond - 1), NO));
             if (settle) {
                 [[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:2.2]];
                 nominal = 48000;
             }
-        } else if (!(failRegistration && nominalOnly)) {
+        } else {
             dispatch_sync(ioQueue, tone(inputBlock, nominal, second++, frame, fullSecond, NO));
             frame += nominal;
         }
-        if (returning) {
-            nominal = 48000;
+        if (recover || [fault hasSuffix:@"return"]) {
+            if (recover) rateChanged(0, NULL);
+            nominal = firstRate;
+            if (recover) rateChanged(0, NULL);
             nominalOnly = YES;
         }
         before = reads;
