@@ -80,11 +80,8 @@ def probe_windows(samples: np.ndarray, count: int = 6, seconds: int = 30) -> lis
 
 def data_offset(path: Path) -> int | None:
     """Byte offset of the sample data. The size fields are not final while recording, so ignore them."""
-    try:
-        with open(path, "rb") as f:
-            head = f.read(65536)
-    except OSError:
-        return None
+    with open(path, "rb") as f:
+        head = f.read(65536)
     if head[:4] != b"RIFF" or head[8:12] != b"WAVE":
         return None
     pos = 12

@@ -105,7 +105,7 @@ def _run(path: Path) -> str:
                 return state["status"]
             if state["status"] == "live":
                 advance(job, state, final=False)
-                if available(job) - state["committed"] > MAX_CHUNK:
+                if available(job) - state["committed"] >= WAIT_FOR:
                     continue
             # still "listening": wait for more speech
         except FileNotFoundError:
@@ -149,29 +149,39 @@ def _decide_language(job: Path, state: dict, length: float, final: bool) -> str:
 
 
 def advance(job: Path, state: dict, final: bool) -> None:
-    """Transcribe the next piece after state["committed"] and send what is ready."""
+    """Commit all ready audio, stopping uploads at the first failed call."""
     end = available(job, final=final)
-    start = state["committed"]
-    if final:
-        cut = end if end - start <= MAX_CHUNK * 5 else _cut(job, start, end, MAX_CHUNK * 5)
-    elif end - start >= WAIT_FOR:
-        cut = _cut(job, start, end - 0.5, MAX_CHUNK)
-    else:
-        cut = None
-    if cut is not None and cut > start:
+    send_error = None
+
+    def ready() -> bool:
+        start = state["committed"]
+        return start < end - 0.01 if final else end - start >= WAIT_FOR
+
+    while ready():
+        start = state["committed"]
+        if final:
+            cut = end if end - start <= MAX_CHUNK * 5 else _cut(job, start, end, MAX_CHUNK * 5)
+        else:
+            cut = _cut(job, start, end - 0.5, MAX_CHUNK)
         lines = transcribe_window(job, state, start, cut)
         state["pending"].extend(lines)
         state["committed"] = cut
         write_json(job / "state.json", state)
-    jobs.send_lines(job, state, final=final and state["committed"] >= end - 0.01)
+        if send_error is None and ready():
+            try:
+                jobs.send_lines(job, state, final=False)
+            except jobs.TooSoonToAsk:
+                pass
+            except Exception as exc:
+                send_error = exc
+    if send_error is not None:
+        raise send_error
+    jobs.send_lines(job, state, final=final)
 
 
 def finish(job: Path, state: dict) -> None:
     """Recording is over: transcribe whatever is left and close the note."""
-    end = available(job, final=True)
-    while state["committed"] < end - 0.01:
-        advance(job, state, final=True)
-    jobs.send_lines(job, state, final=True)
+    advance(job, state, final=True)
     if state.get("parts_sent", 0) == 0:
         write_json(job / "state.json", {**state, "status": "skipped"})  # nothing was said
         state["status"] = "skipped"
