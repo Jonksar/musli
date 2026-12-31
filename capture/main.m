@@ -286,7 +286,7 @@ static NSError *CAError(NSString *what, OSStatus status) {
     AudioDeviceIOProcID _proc;
     dispatch_queue_t _ioQueue;
     AudioObjectPropertyListenerBlock _listener, _rateListener;
-    AVAudioFormat *_format;  // used on _ioQueue only
+    dispatch_source_t _rateWatch;
 }
 
 - (instancetype)initWithWriter:(WavWriter *)writer {
@@ -329,16 +329,7 @@ static NSError *CAError(NSString *what, OSStatus status) {
     UInt32 size = sizeof(asbd);
     st = AudioObjectGetPropertyData(_tap, &a, 0, NULL, &size, &asbd);
     if (st != noErr) { if (error) *error = CAError(@"read tap format", st); [self stop]; return NO; }
-    [self followRateWithFormat:asbd];
-
-    WavWriter *writer = _writer;
-    __weak SystemAudioCapture *weakSelf = self;
-    st = AudioDeviceCreateIOProcIDWithBlock(&_proc, _aggregate, _ioQueue, ^(const AudioTimeStamp *now, const AudioBufferList *input, const AudioTimeStamp *inTime, AudioBufferList *output, const AudioTimeStamp *outTime) {
-        SystemAudioCapture *me = weakSelf;
-        if (!me) return;
-        AVAudioPCMBuffer *buf = [[AVAudioPCMBuffer alloc] initWithPCMFormat:me->_format bufferListNoCopy:input deallocator:nil];
-        if (buf) [writer append:buf];
-    });
+    st = [self createIOProcWithFormat:asbd];
     if (st != noErr) { if (error) *error = CAError(@"create IO proc", st); [self stop]; return NO; }
     st = AudioDeviceStart(_aggregate, _proc);
     if (st != noErr) { if (error) *error = CAError(@"start aggregate device", st); [self stop]; return NO; }
@@ -347,10 +338,14 @@ static NSError *CAError(NSString *what, OSStatus status) {
 }
 
 - (void)stop {
+    if (_rateWatch) {
+        dispatch_source_cancel(_rateWatch);
+        _rateWatch = nil;
+    }
     [self unwatchDefaultOutput];
     if (_rateListener) {
         AudioObjectPropertyAddress a = Addr(kAudioDevicePropertyNominalSampleRate);
-        AudioObjectRemovePropertyListenerBlock(_aggregate, &a, _ioQueue, _rateListener);
+        AudioObjectRemovePropertyListenerBlock(_aggregate, &a, dispatch_get_main_queue(), _rateListener);
         _rateListener = nil;
     }
     if (_aggregate != kAudioObjectUnknown) {
@@ -365,38 +360,67 @@ static NSError *CAError(NSString *what, OSStatus status) {
 // The tap delivers frames at the aggregate device's rate, but kAudioTapPropertyFormat keeps the rate from when
 // the tap was made. They part when the output device changes rate: AirPods drop from 48 to 24 kHz as soon as
 // something opens their microphone.
-- (void)followRateWithFormat:(AudioStreamBasicDescription)tapFormat {
+- (OSStatus)createIOProcWithFormat:(AudioStreamBasicDescription)tapFormat {
     AudioObjectID aggregate = _aggregate;
-    __weak SystemAudioCapture *weakSelf = self;
-    _rateListener = ^(UInt32 n, const AudioObjectPropertyAddress *addrs) {
-        SystemAudioCapture *me = weakSelf;
-        AudioObjectPropertyAddress a = Addr(kAudioDevicePropertyNominalSampleRate);
-        AudioStreamBasicDescription asbd = tapFormat;
+    AudioObjectPropertyAddress a = Addr(kAudioDevicePropertyNominalSampleRate);
+    dispatch_queue_t ioQueue = _ioQueue;
+    dispatch_source_t watch = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+    _rateWatch = watch;
+    __weak dispatch_source_t weakWatch = watch;
+    __block AVAudioFormat *format;
+    __block Float64 lastRate = 0;
+    __block BOOL readFailed = NO;
+    dispatch_block_t refresh = ^{
+        dispatch_source_t active = weakWatch;
+        if (!active || dispatch_source_testcancel(active)) return;
         Float64 rate = 0;
         UInt32 size = sizeof(rate);
-        if (!me) return;
         OSStatus st = AudioObjectGetPropertyData(aggregate, &a, 0, NULL, &size, &rate);
-        if (st != noErr || rate <= 0) {
-            if (!me->_format) me->_format = [[AVAudioFormat alloc] initWithStreamDescription:&asbd];
-            Log(@"could not read the system audio rate (OSStatus %d); assuming %.0f Hz", (int)st, me->_format.sampleRate);
-            return;
+        if (st != noErr || !isfinite(rate) || rate <= 0) {
+            if (!readFailed) Log(@"could not read the system audio rate (OSStatus %d)", (int)st);
+            readFailed = YES;
+            if (lastRate) return;
+            rate = tapFormat.mSampleRate;
+        } else {
+            readFailed = NO;
         }
-        if (me->_format && me->_format.sampleRate == rate) return;
+        if (rate == lastRate) return;
+        AudioStreamBasicDescription asbd = tapFormat;
         asbd.mSampleRate = rate;
-        me->_format = [[AVAudioFormat alloc] initWithStreamDescription:&asbd];
-        Log(@"system audio arrives at %.0f Hz", asbd.mSampleRate);
+        AVAudioFormat *updated = [[AVAudioFormat alloc] initWithStreamDescription:&asbd];
+        if (!updated) return;
+        lastRate = rate;
+        dispatch_async(ioQueue, ^{
+            if (!dispatch_source_testcancel(active)) format = updated;
+        });
+        if (!readFailed) Log(@"system audio arrives at %.0f Hz", rate);
     };
-    AudioObjectPropertyAddress a = Addr(kAudioDevicePropertyNominalSampleRate);
-    OSStatus st = AudioObjectAddPropertyListenerBlock(aggregate, &a, _ioQueue, _rateListener);
-    if (st != noErr) Log(@"could not watch the system audio rate (OSStatus %d)", (int)st);
-    dispatch_sync(_ioQueue, ^{ self->_format = nil; self->_rateListener(1, &a); });
+    _rateListener = ^(UInt32 n, const AudioObjectPropertyAddress *addrs) { refresh(); };
+    OSStatus st = AudioObjectAddPropertyListenerBlock(aggregate, &a, dispatch_get_main_queue(), _rateListener);
+    if (st != noErr) {
+        _rateListener = nil;
+        Log(@"could not watch the system audio rate (OSStatus %d)", (int)st);
+    }
+    dispatch_source_set_timer(watch, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), NSEC_PER_SEC, NSEC_PER_MSEC * 50);
+    dispatch_source_set_event_handler(watch, refresh);
+    dispatch_resume(watch);
+    refresh();
+
+    WavWriter *writer = _writer;
+    return AudioDeviceCreateIOProcIDWithBlock(&_proc, aggregate, ioQueue, ^(const AudioTimeStamp *now, const AudioBufferList *input, const AudioTimeStamp *inTime, AudioBufferList *output, const AudioTimeStamp *outTime) {
+        if (dispatch_source_testcancel(watch) || !format) return;
+        AVAudioPCMBuffer *buf = [[AVAudioPCMBuffer alloc] initWithPCMFormat:format bufferListNoCopy:input deallocator:nil];
+        if (buf) [writer append:buf];
+    });
 }
 
 // The aggregate device is clocked by the output device; rebuild when the user switches output.
 - (void)watchDefaultOutput {
     AudioObjectPropertyAddress a = Addr(kAudioHardwarePropertyDefaultSystemOutputDevice);
+    dispatch_source_t watch = _rateWatch;
     __weak SystemAudioCapture *weakSelf = self;
     _listener = ^(UInt32 n, const AudioObjectPropertyAddress *addrs) {
+        if (dispatch_source_testcancel(watch)) return;
         Log(@"output device changed; restarting system audio capture");
         [weakSelf stop];
         NSError *e = nil;

@@ -1,0 +1,39 @@
+"""Exercise rate changes and teardown with synthetic Core Audio callbacks."""
+
+import subprocess
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from granola_et import audio
+
+
+@pytest.fixture(scope="module")
+def rate_harness(tmp_path_factory):
+    executable = tmp_path_factory.mktemp("capture") / "rate_recovery"
+    sdk = subprocess.check_output(["xcrun", "--show-sdk-path"], text=True).strip()
+    subprocess.run([
+        "clang", "-fobjc-arc", "-O2", "-Wall", "-isysroot", sdk, "-mmacosx-version-min=14.4",
+        "-framework", "Foundation", "-framework", "CoreAudio", "-framework", "AVFoundation",
+        Path(__file__).with_name("rate_recovery.m"), "-o", executable,
+    ], check=True)
+    return executable
+
+
+@pytest.mark.parametrize("fault", ["initial", "change", "registration"])
+def test_rate_recovers_without_another_notification(rate_harness, tmp_path, fault):
+    wav = tmp_path / "tone.wav"
+    subprocess.run([rate_harness, fault, wav], check=True, timeout=15)
+    samples = audio.load(wav)
+    seconds = 2 if fault == "change" else 1
+    assert len(samples) / 16000 == pytest.approx(seconds, abs=0.01)
+    for second in range(seconds):
+        onsets = []
+        for half in (0, 8000):
+            start = second * 16000 + half
+            pulse = samples[start:start + 8000]
+            onsets.append((start + np.flatnonzero(np.abs(pulse) > 0.15)[0]) / 16000)
+            spectrum = np.abs(np.fft.rfft(pulse[2400:4000]))
+            assert np.fft.rfftfreq(1600, 1 / 16000)[spectrum.argmax()] == pytest.approx(6500, abs=10)
+        assert onsets[1] - onsets[0] == pytest.approx(0.5, abs=0.005)

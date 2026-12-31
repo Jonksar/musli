@@ -97,12 +97,12 @@ def _run(path: Path) -> str:
             if state["status"] == "live" and final:
                 if meta.get("ended_at"):
                     state["ended_at"] = jobs.local_iso(meta["ended_at"])
-                finish(job, state)
+                finish(job, state, poll=True)
                 shutil.rmtree(job, ignore_errors=True)
                 log.info("%s: live transcript complete (%s), job removed", job.name, state["status"])
                 return state["status"]
             if state["status"] == "live":
-                advance(job, state, final=False)
+                advance(job, state, final=False, poll=True)
         except FileNotFoundError:
             if path.exists():  # a real missing file (whisper-cli, a model), not the rename below
                 log.exception("%s: live step failed; retrying", path.name)
@@ -150,7 +150,7 @@ def _decide_language(job: Path, state: dict, length: float, final: bool) -> str:
     return "pending"
 
 
-def advance(job: Path, state: dict, final: bool) -> None:
+def advance(job: Path, state: dict, *, final: bool, poll: bool) -> None:
     """Keep transcribing ready audio while the first part awaits confirmation."""
     end = available(job, final=final)
     send_error = None
@@ -170,13 +170,14 @@ def advance(job: Path, state: dict, final: bool) -> None:
             state["pending"].extend(lines)
             state["committed"] = cut
             write_json(job / "state.json", state)
-        if send_error is None or time.monotonic() >= next_poll:
+        if send_error is None or (poll and time.monotonic() >= next_poll):
             previous_attempt = state.get("unconfirmed")
             try:
                 jobs.send_lines(job, state, final=final and not ready())
             except Exception as exc:
                 send_error = exc
-                next_poll = time.monotonic() + POLL
+                if poll:
+                    next_poll = time.monotonic() + POLL
             else:
                 send_error = None
         if not final and job.exists():
@@ -185,7 +186,7 @@ def advance(job: Path, state: dict, final: bool) -> None:
             if send_error is not None:
                 raise send_error
             return
-        if isinstance(send_error, granola.NeedsLogin):
+        if poll and isinstance(send_error, granola.NeedsLogin):
             _notify_login(job, state)
         elif isinstance(send_error, jobs.TooSoonToAsk):
             send_error = None
@@ -194,9 +195,9 @@ def advance(job: Path, state: dict, final: bool) -> None:
             send_error = None
 
 
-def finish(job: Path, state: dict) -> None:
+def finish(job: Path, state: dict, *, poll: bool = False) -> None:
     """Recording is over: transcribe whatever is left and close the note."""
-    advance(job, state, final=True)
+    advance(job, state, final=True, poll=poll)
     if state.get("parts_sent", 0) == 0:
         write_json(job / "state.json", {**state, "status": "skipped"})  # nothing was said
         state["status"] = "skipped"
