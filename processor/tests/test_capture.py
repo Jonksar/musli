@@ -34,6 +34,7 @@ def rate_harness(tmp_path_factory):
         (1.06, "tail-gap-pair tail-gap-pair-timeout tail-stale-pair-listener tail-stale-pair-timer"),
         (1.06, "tail-stale-pair-continuation-listener tail-stale-pair-continuation-timer"),
         (1.06, "tail-stale-pair-failed-listener tail-stale-pair-failed-timer"),
+        (1.08 if direction == "up" else 1.05, "tail-stale-pair-failed-return-listener tail-stale-pair-failed-return-timer"),
         (1.08, "tail-gap-pair-timer tail-gap-pair-listener"), (45.02, "tail-gap-pair-bytes"),
         (1.04, "tail-failed-listener tail-gap tail-stale"), (0.11, "initial-tail-untimed"), (0.2, "initial-tail-reset"),
     ] for event in events.split()),
@@ -48,8 +49,7 @@ def test_aggregate_rate_preserves_tone_and_timing(rate_harness, tmp_path, fault,
         assert peak_frequency(samples[15680:16000]) == pytest.approx(6500, abs=100)
     for start in range(0, seconds * 16000, 8000):
         pulse = samples[start:start + 8000]
-        onset = np.flatnonzero(np.abs(pulse) > 0.15)[0] / 16000
-        assert onset == pytest.approx(0.1, abs=0.005)
+        assert np.flatnonzero(np.abs(pulse) > 0.15)[0] == pytest.approx(1600, abs=80)
         assert peak_frequency(pulse[2400:4000]) == pytest.approx(6500, abs=10)
     if "-tail-" in fault:
         tail = samples[seconds * 16000:]
@@ -65,12 +65,13 @@ def test_pause_and_finalize_preserve_both_channels(rate_harness, tmp_path):
     elapsed, stop = map(float, run.stderr.splitlines()[-1].split())
     meta = json.loads((folder / "meta.json").read_text())
     assert folder.suffix != ".recording" and -0.05 < stop - datetime.fromisoformat(meta["ended_at"]).timestamp() < 1
-    for channel in ("mic", "system"):
+    for channel, tones in {"mic": [6500, 4500], "system": [6500, 5500, 6500, 5500]}.items():
         samples = audio.load(folder / f"{channel}.wav")
         assert len(samples) / 16000 == pytest.approx(elapsed, abs=0.01)
-        assert np.max(np.abs(samples[400:-400])) < 0.01
-        assert peak_frequency(samples[:320]) == pytest.approx(6500, abs=100)
-        assert peak_frequency(samples[-320:]) == pytest.approx(4500 if channel == "mic" else 6500, abs=100)
+        width = len(tones) // 2 * 320
+        assert np.max(np.abs(samples[width + 80:-width - 80])) < 0.01
+        markers = np.concatenate((samples[:width], samples[-width:])).reshape(-1, 320)
+        assert [peak_frequency(pulse) for pulse in markers] == pytest.approx(tones, abs=100)
 
 
 def peak_frequency(samples):

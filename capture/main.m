@@ -181,28 +181,37 @@ static Float64 RoundedRate(double measured, Float64 nominal) {
     return 0;
 }
 
-- (void)writePending {
+- (void)writePending:(NSDate *)cutoff {
+    for (InputChunk *chunk in _pending.reverseObjectEnumerator) {
+        if (!chunk.end && !cutoff) return;
+        chunk.rate = chunk.rate ?: chunk.fallback ?: _fallbackRate ?: chunk.buffer.format.sampleRate;
+        if (chunk.end) continue;
+        chunk.end = cutoff;
+        cutoff = [cutoff dateByAddingTimeInterval:-(chunk.buffer.frameLength / chunk.rate)];
+    }
     for (InputChunk *chunk in _pending) {
-        Float64 rate = chunk.rate ?: chunk.fallback ?: _fallbackRate;
         AVAudioPCMBuffer *buffer = chunk.buffer;
-        if (rate && rate != buffer.format.sampleRate) {
+        if (chunk.rate != buffer.format.sampleRate) {
             AudioStreamBasicDescription asbd = *buffer.format.streamDescription;
-            asbd.mSampleRate = rate;
+            asbd.mSampleRate = chunk.rate;
             AVAudioFormat *format = [[AVAudioFormat alloc] initWithStreamDescription:&asbd];
             buffer = [[AVAudioPCMBuffer alloc] initWithPCMFormat:format bufferListNoCopy:buffer.audioBufferList deallocator:nil];
         }
         [self write:buffer endingAt:chunk.end];
     }
     [_pending removeAllObjects];
-    _pendingBytes = _groupStart = 0;
-    _cadenceRate = 0;
+    _cadenceRate = _pendingBytes = _groupStart = 0;
 }
 
 - (void)updateInputRate:(Float64)rate final:(BOOL)final {
+    NSDate *cutoff = self.cutoff;
     dispatch_async(_queue, ^{
         BOOL matches = fabs(rate - self->_cadenceRate) < rate * 0.005;
-        if (!final && !rate && self->_inputRate != self->_nominalRate) return;
-        if (!final && rate && rate == self->_nominalRate && self->_inputRate && !matches) return;
+        BOOL unchanged = rate && rate == self->_nominalRate && !matches;
+        if (!final && unchanged && (self->_inputRate || self->_fallbackRate != rate)) {
+            self->_fallbackRate = self->_inputRate ?: rate;
+            return;
+        }
         self->_fallbackRate = self->_inputRate ?: self->_fallbackRate;
         self->_rateChanged = !final && rate && (self->_rateChanged || rate != self->_nominalRate);
         if (rate) {
@@ -211,10 +220,10 @@ static Float64 RoundedRate(double measured, Float64 nominal) {
                 if (i < self->_groupStart) chunk.rate = chunk.rate ?: chunk.fallback ?: rate;
                 else if (!chunk.rate || matches) chunk.rate = rate;
             }
-            if (matches || rate != self->_nominalRate) self->_cadenceRate = 0;
+            if (!unchanged) self->_cadenceRate = 0;
             self->_nominalRate = rate;
         }
-        if (final) { [self writePending]; self->_nominalRate = self->_fallbackRate = 0; }
+        if (final) { [self writePending:cutoff]; self->_nominalRate = self->_fallbackRate = 0; }
         self->_inputRate = final ? 0 : rate;
     });
 }
@@ -247,7 +256,7 @@ static Float64 RoundedRate(double measured, Float64 nominal) {
                 if (!self->_rateChanged) self->_inputRate = measured;
                 self->_cadenceRate = 0;
             }
-            if (previous.rate && !self->_cadenceRate && (!self->_groupStart || self->_rateChanged)) [self writePending];
+            if (previous.rate && !self->_cadenceRate && (!self->_groupStart || self->_rateChanged)) [self writePending:nil];
             if (reset && !self->_rateChanged) {
                 self->_fallbackRate = self->_inputRate ?: self->_fallbackRate;
                 self->_inputRate = self->_cadenceRate = 0;
@@ -262,15 +271,15 @@ static Float64 RoundedRate(double measured, Float64 nominal) {
         chunk.fallback = self->_fallbackRate;
         chunk.buffer = copy;
         chunk.time = time;
-        chunk.end = cutoff ?: now;
+        chunk.end = cutoff ? nil : now;
         [self->_pending addObject:chunk];
-        if (self->_inputRate && !self->_cadenceRate && !self->_groupStart) return;
+        if (cutoff || (self->_inputRate && !self->_cadenceRate && !self->_groupStart)) return;
         self->_pendingBytes += copy.frameLength * copy.format.streamDescription->mBytesPerFrame * copy.audioBufferList->mNumberBuffers;
-        if (self->_pendingBytes >= 4 * 1024 * 1024) [self writePending];
+        if (self->_pendingBytes >= 4 * 1024 * 1024) [self writePending:nil];
         else if (self->_pending.count == 1) {
             __weak InputChunk *first = chunk;
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), self->_queue, ^{
-                if (first && first == self->_pending.firstObject) [self writePending];
+                if (first && first == self->_pending.firstObject) [self writePending:nil];
             });
         }
     });
@@ -474,18 +483,14 @@ static NSError *CAError(NSString *what, OSStatus status) {
     _aggregate = _tap = kAudioObjectUnknown;
 }
 
-// The tap delivers frames at the aggregate device's rate, but kAudioTapPropertyFormat keeps the rate from when
-// the tap was made. They part when the output device changes rate: AirPods drop from 48 to 24 kHz as soon as
-// something opens their microphone.
 - (Float64)readRate {
     AudioObjectPropertyAddress a = Addr(kAudioDevicePropertyNominalSampleRate);
     Float64 rate = 0;
     UInt32 size = sizeof(rate);
     OSStatus st = AudioObjectGetPropertyData(_aggregate, &a, 0, NULL, &size, &rate);
-    if (st != noErr || !isfinite(rate) || rate <= 0) {
-        if (_lastRate) Log(@"could not read the system audio rate (OSStatus %d)", (int)st);
-        rate = 0;
-    } else if (rate != _lastRate) Log(@"system audio arrives at %.0f Hz", rate);
+    if (st != noErr || !isfinite(rate) || rate <= 0) rate = 0;
+    if (!rate && _lastRate) Log(@"could not read the system audio rate (OSStatus %d)", (int)st);
+    if (rate && rate != _lastRate) Log(@"system audio arrives at %.0f Hz", rate);
     return _lastRate = rate;
 }
 
@@ -504,12 +509,10 @@ static NSError *CAError(NSString *what, OSStatus status) {
         Float64 rate = [weakSelf readRate];
         dispatch_async(ioQueue, ^{ [writer updateInputRate:rate final:NO]; });
     };
-    _rateListener = ^(UInt32 n, const AudioObjectPropertyAddress *addrs) { refresh(); };
-    OSStatus st = AudioObjectAddPropertyListenerBlock(_aggregate, &a, dispatch_get_main_queue(), _rateListener);
-    if (st != noErr) {
-        _rateListener = nil;
-        Log(@"could not watch the system audio rate (OSStatus %d)", (int)st);
-    }
+    AudioObjectPropertyListenerBlock listener = ^(UInt32 n, const AudioObjectPropertyAddress *addrs) { refresh(); };
+    OSStatus st = AudioObjectAddPropertyListenerBlock(_aggregate, &a, dispatch_get_main_queue(), listener);
+    if (st == noErr) _rateListener = listener;
+    else Log(@"could not watch the system audio rate (OSStatus %d)", (int)st);
     dispatch_source_set_timer(watch, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), NSEC_PER_SEC, NSEC_PER_MSEC * 50);
     dispatch_source_set_event_handler(watch, refresh);
     dispatch_resume(watch);
