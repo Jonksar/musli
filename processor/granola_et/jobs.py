@@ -303,10 +303,8 @@ def _batch_job_lock(job: Path, *, blocking: bool):
     with ExitStack() as locks:
         try:
             locks.enter_context(job_lock(job, blocking=blocking))
-        except FileNotFoundError:
-            ready = False
-        except BlockingIOError:
-            if blocking:
+        except (FileNotFoundError, BlockingIOError) as exc:
+            if blocking and isinstance(exc, BlockingIOError):
                 raise
             ready = False
         else:
@@ -317,10 +315,9 @@ def _batch_job_lock(job: Path, *, blocking: bool):
 def process(job: Path, force: bool = False) -> str:
     """Advance one finished job as far as it can go. Returns its status."""
     while True:
-        with queue_lock():
-            with _batch_job_lock(job, blocking=False) as ready:
-                if ready:
-                    return _process(job, force)
+        with queue_lock(), _batch_job_lock(job, blocking=False) as ready:
+            if ready:
+                return _process(job, force)
         with _batch_job_lock(job, blocking=True) as ready:
             if not ready:
                 return "done-live"
@@ -356,6 +353,7 @@ def _process(job: Path, force: bool) -> str:
                 raise
         except Exception as exc:
             failure = record_failure(job, state, exc)
+            write_json(job / "state.json", state)
         return failure is None
 
     try:
@@ -370,7 +368,14 @@ def _process(job: Path, force: bool) -> str:
     except TooSoonToAsk:
         return "waiting"
     except Exception as exc:
-        return failure or record_failure(job, state, exc)
+        failure = failure or record_failure(job, state, exc)
+        write_json(job / "state.json", state)
+    if failure == "needs-login":
+        if not state.get("notified_login"):
+            notify("An Estonian transcript is ready. Run `granola-et login` to let it import into Granola.")
+            state["notified_login"] = True
+            write_json(job / "state.json", state)
+        log.info("%s: waiting for Granola sign-in", job.name)
     if failure:
         return failure
     if state["status"] in ("imported", "skipped"):
@@ -383,19 +388,12 @@ def record_failure(job: Path, state: dict, exc: Exception) -> str:
     if isinstance(exc, granola.NeedsLogin):
         state["status_detail"] = "needs-login"
         state["next_attempt"] = (_now() + timedelta(minutes=30)).isoformat()
-        write_json(job / "state.json", state)
-        if not state.get("notified_login"):
-            notify("An Estonian transcript is ready. Run `granola-et login` to let it import into Granola.")
-            state["notified_login"] = True
-            write_json(job / "state.json", state)
-        log.info("%s: waiting for Granola sign-in", job.name)
         return "needs-login"
     else:
         attempts = state.get("attempts", 0) + 1
         state["attempts"] = attempts
         state["last_error"] = f"{type(exc).__name__}: {str(exc)[:300]}"
         state["next_attempt"] = (_now() + min(timedelta(minutes=5 * 2**attempts), timedelta(hours=6))).isoformat()
-        write_json(job / "state.json", state)
         log.exception("%s: attempt %d failed", job.name, attempts)
         return "failed"
 

@@ -197,23 +197,6 @@ def test_a_folder_without_a_time_in_its_name_expires_by_its_age_on_disk(queue):
     assert jobs.expire(job)
 
 
-def test_drain_checks_expiry_after_waiting_for_the_queue(queue, monkeypatch, clock):
-    job = make_job(queue)
-    jobs.write_json(job / "meta.json", {"started_at": (jobs._now() - timedelta(days=6, hours=23)).isoformat()})
-    queue_lock = jobs.queue_lock
-
-    @contextlib.contextmanager
-    def delayed_lock():
-        with queue_lock():
-            clock(hours=2)
-            yield
-
-    monkeypatch.setattr(jobs, "queue_lock", delayed_lock)
-    monkeypatch.setattr(jobs, "_process", lambda *a, **k: pytest.fail("expired job reached processing"))
-    assert jobs.drain() == {}
-    assert not job.exists()
-
-
 @pytest.fixture
 def expired_folder(queue):
     job = queue / "notes"
@@ -223,9 +206,13 @@ def expired_folder(queue):
     return job
 
 
-def test_competing_drains_preserve_the_expiry_age_before_lock_creation(queue, expired_folder, monkeypatch):
+@pytest.mark.parametrize("dated", [False, True], ids=["folder-age", "expires-while-waiting"])
+def test_competing_drains_check_expiry_after_waiting(queue, expired_folder, monkeypatch, clock, dated):
+    if dated:
+        started = jobs._now() - timedelta(days=6, hours=23)
+        jobs.write_json(expired_folder / "meta.json", {"started_at": started.isoformat()})
     monkeypatch.setattr(jobs, "_process", lambda *a, **k: pytest.fail("expired job reached _process"))
-    competing = Barrier(2, timeout=5)
+    competing = Barrier(2, action=lambda: clock(hours=2), timeout=5)
     flock = fcntl.flock
 
     def coordinate(fh, operation):
@@ -235,8 +222,7 @@ def test_competing_drains_preserve_the_expiry_age_before_lock_creation(queue, ex
 
     monkeypatch.setattr(fcntl, "flock", coordinate)
     with ThreadPoolExecutor(max_workers=2) as workers:
-        drains = [workers.submit(jobs.drain) for _ in range(2)]
-        assert [drain.result(timeout=5) for drain in drains] == [{}, {}]
+        assert list(workers.map(lambda _: jobs.drain(), range(2), timeout=5)) == [{}, {}]
     assert not expired_folder.exists()
 
 

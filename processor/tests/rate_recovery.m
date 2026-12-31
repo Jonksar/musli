@@ -6,7 +6,7 @@
 enum { Tap = 11, Aggregate = 22, TapRate = 44100 };
 static Float64 nominal;
 static BOOL failRead, failRegistration, nominalOnly, lastTimed;
-static unsigned reads, blocksPerSecond;
+static unsigned reads, blocksPerSecond = 50;
 static AudioObjectPropertyListenerBlock rateChanged, outputChanged;
 static dispatch_queue_t ioQueue;
 static AudioDeviceIOBlock inputBlock;
@@ -18,12 +18,10 @@ static OSStatus readProperty(AudioObjectID device, const AudioObjectPropertyAddr
     assert(device == Aggregate && address->mSelector == kAudioDevicePropertyNominalSampleRate);
     assert([NSThread isMainThread] && *size == sizeof(nominal));
     reads++;
-    if (failRead) {
-        failRead = NO;
-        return kAudioHardwareUnspecifiedError;
-    }
+    OSStatus status = failRead ? kAudioHardwareUnspecifiedError : noErr;
+    failRead = NO;
     *(Float64 *)value = nominal;
-    return noErr;
+    return status;
 }
 
 static OSStatus setListener(AudioObjectID device, const AudioObjectPropertyAddress *address,
@@ -64,8 +62,7 @@ static OSStatus stopInput(AudioObjectID device, AudioDeviceIOProcID proc) {
 #include "../../capture/main.m"
 #undef main
 
-@interface SyntheticCapture : SystemAudioCapture
-@end
+@interface SyntheticCapture : SystemAudioCapture @end
 @implementation SyntheticCapture
 - (BOOL)start:(NSError **)error { abort(); }
 - (void)prepare {
@@ -77,9 +74,15 @@ static OSStatus stopInput(AudioObjectID device, AudioDeviceIOProcID proc) {
 }
 @end
 
+@interface SyntheticMic : NSObject @end
+@implementation SyntheticMic
+- (void)stop { nominal = 48000; }
+@end
+
+static WavWriter *mic;
 static dispatch_block_t tone(AudioDeviceIOBlock input, UInt32 rate, int second, UInt32 frame, NSRange blocks, BOOL marker) {
     return ^{
-        AVAudioFormat *format = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:TapRate channels:1];
+        AVAudioFormat *format = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:mic ? rate : TapRate channels:1];
         UInt32 frames = rate / blocksPerSecond;
         AVAudioPCMBuffer *pcm = [[AVAudioPCMBuffer alloc] initWithPCMFormat:format frameCapacity:frames];
         pcm.frameLength = frames;
@@ -96,6 +99,7 @@ static dispatch_block_t tone(AudioDeviceIOBlock input, UInt32 rate, int second, 
             if (nominalOnly || n == 3 || (n + 1 == blocksPerSecond && !lastTimed)) time.mFlags = 0;
             if (n == 20) time.mSampleTime += frames;
             if (n == 12 || n == 20) time.mHostTime += [AVAudioTime hostTimeForSeconds:0.02];
+            [mic append:pcm inputTime:NULL];
             input(&now, pcm.audioBufferList, &time, pcm.mutableAudioBufferList, &now);
         }
     };
@@ -114,6 +118,24 @@ int main(int argc, const char **argv) {
         assert(argc == 3);
         NSURL *url = [NSURL fileURLWithPath:@(argv[2])];
         NSString *fault = @(argv[1]);
+        if ([fault isEqual:@"pause"]) {
+            Session *session = [[Session alloc] initWithQueue:url error:NULL];
+            mic = [session valueForKey:@"mic"];
+            SyntheticCapture *source = [[SyntheticCapture alloc] initWithWriter:[session valueForKey:@"system"]];
+            for (int pass = 0; pass < 2; pass++) {
+                nominal = 24000;
+                failRead = YES;
+                [source prepare];
+                [[session valueForKey:@"sources"] addObjectsFromArray:@[[SyntheticMic new], source]];
+                [session setValue:@YES forKey:@"capturing"];
+                [session setValue:[NSDate date] forKey:@"captureStart"];
+                dispatch_sync(ioQueue, tone(inputBlock, nominal, 0, 0, NSMakeRange(0, 1), YES));
+                fprintf(stderr, "%.6f\n", -session.started.timeIntervalSinceNow);
+                if (pass) return [session finalizeWithReason:@"test"] ? 0 : 1;
+                [session pause];
+                [NSThread sleepUntilDate:[session.started dateByAddingTimeInterval:0.8]];
+            }
+        }
         NSDate *origin = [fault isEqual:@"initial-untimed"] ? [NSDate date] : [NSDate dateWithTimeIntervalSinceNow:30];
         WavWriter *writer = [[WavWriter alloc] initWithURL:url origin:origin error:NULL];
         assert(writer);
@@ -128,11 +150,12 @@ int main(int argc, const char **argv) {
         BOOL initial = [fault hasPrefix:@"initial"], up = [fault hasPrefix:@"up"];
         BOOL stop = [fault hasPrefix:@"stop"], recover = [fault hasSuffix:@"recover"];
         BOOL timer = [fault hasSuffix:@"timer"], tail = [fault containsString:@"tail"];
-        BOOL between = timer || [fault hasSuffix:@"listener"];
-        BOOL split = tail || between;
-        BOOL settle = [fault hasSuffix:@"settle"];
-        lastTimed = settle;
+        BOOL between = timer || [fault hasSuffix:@"listener"], split = tail || between;
+        BOOL settle = [fault hasSuffix:@"settle"], reset = [fault hasSuffix:@"reset"];
+        BOOL boundary = reset || [fault hasSuffix:@"boundary"];
+        BOOL timeout = [fault hasSuffix:@"timeout"], bytes = [fault hasSuffix:@"bytes"];
         BOOL fallback = [fault isEqual:@"stop-fallback-untimed"];
+        lastTimed = settle || boundary;
         nominalOnly = [fault isEqual:@"nominal"] || [fault containsString:@"untimed"] || recover;
         failRead = initial;
         failRegistration = [fault containsString:@"registration"];
@@ -142,33 +165,34 @@ int main(int argc, const char **argv) {
         [capture prepare];
         assert(reads == before + 1 && !failRead);
         blocksPerSecond = between && nominalOnly ? 40 : 50;
-        NSRange fullSecond = NSMakeRange(0, blocksPerSecond);
-        int second = 0;
-        UInt32 frame = 0;
-        if (!initial) {
-            dispatch_sync(ioQueue, tone(inputBlock, nominal, second++, frame, fullSecond, NO));
-            frame += nominal;
+        UInt32 second = !initial, frame = initial || reset ? 0 : firstRate;
+        if (!initial) dispatch_sync(ioQueue, tone(inputBlock, nominal, 0, 0, NSMakeRange(0, blocksPerSecond - boundary), NO));
+        if (boundary) {
+            failRead = YES;
+            rateChanged(0, NULL);
+            dispatch_sync(ioQueue, tone(inputBlock, nominal, 0, 0, NSMakeRange(49, 1), YES));
+            if (reset) blocksPerSecond = up ? 100 : 25;
         }
-        BOOL oldTail = [fault containsString:@"-old"];
+        NSRange fullSecond = NSMakeRange(0, blocksPerSecond);
         UInt32 changedRate = up || fallback ? 48000 : 24000;
-        if (!oldTail) nominal = changedRate;
-        if (settle || (!split && !initial && !failRegistration)) {
-            failRead = ![fault isEqual:@"nominal"];
+        if (![fault containsString:@"-old"]) nominal = changedRate;
+        if (settle || timeout || bytes || (!split && !initial && !failRegistration && !reset)) {
+            failRead = !boundary && ![fault isEqual:@"nominal"];
             rateChanged(0, NULL);
             assert(!failRead);
         }
         if (split) {
-            dispatch_block_t first = tone(inputBlock, nominal, second, frame, NSMakeRange(0, 1), tail);
+            dispatch_block_t first = tone(inputBlock, nominal, second, frame, NSMakeRange(0, bytes ? 1093 : 1), tail);
             if ([fault hasSuffix:@"queued"]) finalInput = first;
             else dispatch_sync(ioQueue, first);
-            nominal = changedRate;
+            nominal = timeout ? 0 : changedRate;
             failRead = [fault containsString:@"failed"];
             if (timer) waitForRateRead();
             else if (between || settle || [fault hasSuffix:@"after"]) rateChanged(0, NULL);
             if (between) dispatch_sync(ioQueue, tone(inputBlock, nominal, second, frame, NSMakeRange(1, blocksPerSecond - 1), NO));
-            if (settle) {
+            if (settle || timeout) {
                 [[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:2.2]];
-                nominal = 48000;
+                nominal = settle ? firstRate : changedRate;
             }
         } else {
             dispatch_sync(ioQueue, tone(inputBlock, nominal, second++, frame, fullSecond, NO));
@@ -185,7 +209,7 @@ int main(int argc, const char **argv) {
         staleOutput(0, NULL);
         dispatch_sync(ioQueue, tone(staleInput, 48000, 0, 0, fullSecond, NO));
         assert(reads == before);
-        if (!stop && !split) {
+        if (!stop && !split && !boundary) {
             waitForRateRead();
             dispatch_sync(ioQueue, tone(inputBlock, nominal, second, frame, fullSecond, NO));
         } else if (stop) failRead = fallback || !nominalOnly;
