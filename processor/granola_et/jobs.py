@@ -12,7 +12,7 @@ import logging
 import os
 import shutil
 import subprocess
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -104,13 +104,14 @@ def transcribe_job(job: Path, state: dict) -> None:
         path = job / f"{name}.wav"
         if audio.ensure_readable(path):
             channels[name] = audio.load(path)
-    verdict = asr.identify(channels)
-    log.info("%s: language %s (%s)", job.name, verdict.language, verdict.reason)
-    state["language"] = verdict.language
-    state["language_reason"] = verdict.reason
-    if verdict.language != "et":
-        state["status"] = "skipped"
-        return
+    if state.get("language") != "et":
+        verdict = (asr.identify(channels) if "language" in state
+                   else asr.identify_recording(channels, early=state.get("probe_after", 0.0)))
+        log.info("%s: language %s (%s)", job.name, verdict.language, verdict.reason)
+        state.update(language=verdict.language, language_reason=verdict.reason)
+        if verdict.language != "et":
+            state["status"] = "skipped"
+            return
     mic = asr.transcribe(job / "mic.wav", transcript.MIC) if "mic" in channels else []
     system = asr.transcribe(job / "system.wav", transcript.SYSTEM) if "system" in channels else []
     lines = transcript.format_lines(transcript.merge(mic, system))
@@ -149,6 +150,8 @@ def send_lines(job: Path, state: dict, final: bool) -> None:
     earlier refusal is something else, and a new note whose first part was never confirmed may exist all the
     same. A first part that certainly created nothing does not count.
     """
+    if not final and (state.get("unconfirmed") or {}).get("whole"):
+        return
     try:
         if state.get("restarted_at") and state["parts_sent"] == 0:
             raise granola.ImportExpired("the first part of the new note was not confirmed")
@@ -287,21 +290,49 @@ def _send_parts(job: Path, state: dict, final: bool) -> None:
 
 
 @contextmanager
-def job_lock(job: Path):
-    """Held by the live processor for the whole meeting and by `process`; follows the folder rename."""
-    with open(job / ".job.lock", "a") as fh:
-        fcntl.flock(fh, fcntl.LOCK_EX)
-        yield
+def job_lock(job: Path, *, blocking: bool = True, batch: bool = False):
+    with ExitStack() as files, ExitStack() as held:
+        descriptors = {}
+        while True:
+            if batch and blocking:
+                held.enter_context(queue_lock())
+            for path in (job, job / ".job.lock"):
+                if path not in descriptors:
+                    if batch and path != job and not path.exists():
+                        continue
+                    flags = os.O_DIRECTORY if path == job else 0 if batch else os.O_CREAT
+                    descriptors[path] = os.open(path, os.O_RDONLY | flags, 0o600)
+                    files.callback(os.close, descriptors[path])
+                fd = descriptors[path]
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    if not blocking:
+                        raise
+                    held.close()
+                    fcntl.flock(fd, fcntl.LOCK_EX)
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                    break
+                held.callback(fcntl.flock, fd, fcntl.LOCK_UN)
+                if not os.path.samefile(fd, path):
+                    raise FileNotFoundError(path)
+            else:
+                yield
+                return
 
 
-def process(job: Path, force: bool = False) -> str:
-    """Advance one finished job as far as it can go. Returns its status."""
-    if not job.exists():
-        return "done-live"
-    with job_lock(job):
-        if not job.exists():  # the live processor finished and removed it while we waited
-            return "done-live"
-        return _process(job, force)
+def process(job: Path, force: bool = False, *, draining: bool = False) -> str | None:
+    """Advance one finished job as far as it can go. A drain skips missing, busy and expired jobs."""
+    with ExitStack() as locks:
+        try:
+            locks.enter_context(job_lock(job, blocking=not draining, batch=True))
+        except (FileNotFoundError, BlockingIOError):
+            return None if draining else "done-live"
+        return None if draining and expire(job) else _process(job, force)
+
+
+def retry_due(state: dict) -> bool:
+    return not state.get("next_attempt") or datetime.fromisoformat(state["next_attempt"]) <= _now()
 
 
 def _process(job: Path, force: bool) -> str:
@@ -314,41 +345,69 @@ def _process(job: Path, force: bool) -> str:
         state["status"] = "pending"
     if meta.get("ended_at"):
         state["ended_at"] = local_iso(meta["ended_at"])
-    if not force and state.get("next_attempt") and datetime.fromisoformat(state["next_attempt"]) > _now():
+    if not force and not retry_due(state):
         return "waiting"
+    failure = notification_error = None
+
+    def save_failure(exc: Exception) -> None:
+        nonlocal failure, notification_error
+        failure = failure or record_failure(job, state, exc)
+        write_json(job / "state.json", state)
+        if failure == "needs-login" and notification_error is None:
+            try:
+                live.notify_login(job, state)
+            except Exception as error:
+                notification_error = error
+
+    def send(final: bool) -> bool:
+        nonlocal failure
+        if failure and not retry_due(state):
+            return False
+        failure = None
+        try:
+            send_lines(job, state, final)
+        except TooSoonToAsk:
+            if final:
+                raise
+        except Exception as exc:
+            save_failure(exc)
+        return failure is None
+
     try:
         if state["status"] == "pending":
             transcribe_job(job, state)
             write_json(job / "state.json", state)
             _delete_audio(job)  # audio is not needed once transcribed or skipped
         if state["status"] == "live":  # live processor stopped early: finish the remainder now
-            live.finish(job, state)
+            live.finish(job, state, batch_send=send)
         if state["status"] == "transcribed":
-            send_lines(job, state, final=True)
-    except granola.NeedsLogin:
-        state["status_detail"] = "needs-login"
-        state["next_attempt"] = (_now() + timedelta(minutes=30)).isoformat()
-        write_json(job / "state.json", state)
-        if not state.get("notified_login"):
-            notify("An Estonian transcript is ready. Run `granola-et login` to let it import into Granola.")
-            state["notified_login"] = True
-            write_json(job / "state.json", state)
-        log.info("%s: waiting for Granola sign-in", job.name)
-        return "needs-login"
+            send(True)
     except TooSoonToAsk:
         return "waiting"
     except Exception as exc:
-        attempts = state.get("attempts", 0) + 1
-        state["attempts"] = attempts
-        state["last_error"] = f"{type(exc).__name__}: {str(exc)[:300]}"
-        state["next_attempt"] = (_now() + min(timedelta(minutes=5 * 2**attempts), timedelta(hours=6))).isoformat()
-        write_json(job / "state.json", state)
-        log.exception("%s: attempt %d failed", job.name, attempts)
-        return "failed"
+        save_failure(exc)
+    if failure == "needs-login" and notification_error:
+        raise notification_error
+    if failure:
+        return failure
     if state["status"] in ("imported", "skipped"):
         shutil.rmtree(job, ignore_errors=True)
         log.info("%s: %s, job removed", job.name, state["status"])
     return state["status"]
+
+
+def record_failure(job: Path, state: dict, exc: Exception) -> str:
+    if isinstance(exc, granola.NeedsLogin):
+        state["status_detail"] = "needs-login"
+        state["next_attempt"] = (_now() + timedelta(minutes=30)).isoformat()
+        return "needs-login"
+    else:
+        attempts = state.get("attempts", 0) + 1
+        state["attempts"] = attempts
+        state["last_error"] = f"{type(exc).__name__}: {str(exc)[:300]}"
+        state["next_attempt"] = (_now() + min(timedelta(minutes=5 * 2**attempts), timedelta(hours=6))).isoformat()
+        log.exception("%s: attempt %d failed", job.name, attempts)
+        return "failed"
 
 
 def jobs() -> list[Path]:
@@ -379,8 +438,5 @@ def expire(job: Path) -> bool:
 
 
 def drain() -> dict[str, str]:
-    results = {}
-    for job in jobs():
-        if not expire(job):
-            results[job.name] = process(job)
-    return results
+    with queue_lock():
+        return {job.name: status for job in jobs() if (status := process(job, draining=True)) is not None}

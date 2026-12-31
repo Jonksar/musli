@@ -70,7 +70,7 @@ def probe_windows(samples: np.ndarray, count: int = 6, seconds: int = 30) -> lis
     per_window = seconds * RATE // FRAME
     n = len(db) // per_window
     if n == 0:
-        return [0] if len(db) else []
+        return [0] if voiced(db).any() else []
     share = voiced(db)[: n * per_window].reshape(n, per_window).mean(axis=1)
     ranked = [i for i in np.argsort(-share) if share[i] > 0.2][:count]
     return sorted(int(i) * seconds for i in ranked)
@@ -80,11 +80,8 @@ def probe_windows(samples: np.ndarray, count: int = 6, seconds: int = 30) -> lis
 
 def data_offset(path: Path) -> int | None:
     """Byte offset of the sample data. The size fields are not final while recording, so ignore them."""
-    try:
-        with open(path, "rb") as f:
-            head = f.read(65536)
-    except OSError:
-        return None
+    with open(path, "rb") as f:
+        head = f.read(65536)
     if head[:4] != b"RIFF" or head[8:12] != b"WAVE":
         return None
     pos = 12
@@ -127,11 +124,11 @@ def write_samples(samples: np.ndarray, out: Path) -> None:
 def quietest_point(channels: list[np.ndarray], start: float) -> float:
     """Time (s, offset by `start`) of the latest 300 ms stretch that is about as quiet as the quietest
     one across all channels: a pause, where a chunk can be cut without splitting a word."""
-    levels = [frame_dbfs(c) for c in channels if len(c)]
-    if not levels:
+    n = max(map(len, channels), default=0)
+    if n < FRAME:
         return start
-    n = min(len(lv) for lv in levels)
-    level = np.max(np.stack([lv[:n] for lv in levels]), axis=0)
+    levels = [frame_dbfs(c if len(c) == n else np.pad(c, (0, n - len(c)))) for c in channels]
+    level = np.max(np.stack(levels), axis=0)
     smooth = np.convolve(level, np.ones(10) / 10, mode="same")
-    best = np.flatnonzero(smooth <= smooth.min() + 3)[-1]
+    best = int(np.flatnonzero(smooth <= smooth.min() + 3)[-1])
     return start + best * FRAME / RATE

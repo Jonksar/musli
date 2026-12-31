@@ -44,9 +44,6 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "login":
         granola.login()
         print("Signed in to Granola.")
-        with jobs.queue_lock():
-            print(json.dumps(jobs.drain(), indent=2))
-        return 0
     if args.cmd == "status":
         for job in jobs.jobs():
             state = jobs.read_json(job / "state.json")
@@ -56,11 +53,10 @@ def main(argv: list[str] | None = None) -> int:
         from . import live
         print(live.run(args.job))
         return 0
-    with jobs.queue_lock():
-        if args.cmd == "process":
-            print(jobs.process(args.job.resolve(), force=args.force))
-        else:
-            print(json.dumps(jobs.drain(), indent=2))
+    if args.cmd == "process":
+        print(jobs.process(args.job.resolve(), force=args.force))
+    else:
+        print(json.dumps(jobs.drain(), indent=2))
     return 0
 
 

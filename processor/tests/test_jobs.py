@@ -1,17 +1,21 @@
 import contextlib
+import fcntl
 import html
 import json
 import os
 import time
 import wave
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+from threading import Barrier
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
 from mcp import types
 
-from granola_et import asr, config, granola, jobs, live
+from granola_et import asr, cli, config, granola, jobs, live
 from granola_et.asr import LanguageVerdict
 from granola_et.transcript import MIC, SYSTEM, Segment
 
@@ -103,16 +107,27 @@ def test_non_estonian_job_is_skipped_without_import_and_audio_is_deleted(queue, 
     assert not job.exists()
 
 
-def test_failure_after_transcription_retries_import_without_retranscribing(queue, estonian, monkeypatch):
-    fake = FakeGranola(fail_on_part=0)
+@pytest.mark.parametrize("failure", ["fresh", "interrupted", "upload"])
+def test_failed_job_retries_only_the_incomplete_step(queue, estonian, monkeypatch, capsys, failure):
+    fake = FakeGranola(fail_on_part=0 if failure == "upload" else None)
     monkeypatch.setattr(granola, "import_part", fake.import_part)
     job = make_job(queue)
-    assert jobs.process(job) == "failed"
-    assert not list(job.glob("*.wav")), "audio is deleted once transcribed"
+    if failure == "interrupted":
+        jobs.write_json(job / "state.json", {"status": "listening"})
+    with monkeypatch.context() as m:
+        if failure != "upload":
+            m.setattr(asr, "transcribe", Mock(side_effect=RuntimeError("transcription unavailable")))
+        assert jobs.process(job) == "failed"
+    if failure == "upload":
+        assert not list(job.glob("*.wav")), "audio is deleted once transcribed"
+        monkeypatch.setattr(asr, "transcribe", lambda *a, **k: pytest.fail("must not re-transcribe"))
+    else:
+        assert cli.main(["status"]) == 0
+        assert capsys.readouterr().out.split()[1] == "pending"
     assert jobs.process(job) == "waiting", "back-off is respected"
-    monkeypatch.setattr(asr, "transcribe", lambda *a, **k: pytest.fail("must not re-transcribe"))
     assert jobs.process(job, force=True) == "imported"
     assert len(fake.calls) == 1
+    assert not job.exists()
 
 
 def test_multi_part_import_resumes_after_crash(queue, estonian, monkeypatch):
@@ -165,13 +180,59 @@ def test_a_recent_recovered_recording_is_kept(queue):
     assert job.exists()
 
 
-def test_a_folder_without_a_time_in_its_name_expires_by_its_age_on_disk(queue):
+@pytest.mark.parametrize("age", ["folder", "dated", "interrupted", "direct"])
+def test_expiry_by_age_on_disk_or_after_waiting(queue, monkeypatch, clock, age):
     job = make_job(queue, name="notes")
     (job / "meta.json").unlink()
     assert not jobs.expire(job)
     old = time.time() - 8 * 86400
     os.utime(job, (old, old))
-    assert jobs.expire(job)
+    if age == "direct":
+        assert jobs.expire(job)
+        return
+    if age == "dated":
+        started = jobs._now() - timedelta(days=6, hours=23)
+        jobs.write_json(job / "meta.json", {"started_at": started.isoformat()})
+    competing = Barrier(2, action=lambda: clock(hours=2), timeout=5)
+    flock = fcntl.flock
+
+    def coordinate(fh, operation):
+        if isinstance(fh, int) and age == "interrupted":
+            raise InterruptedError
+        if age != "interrupted" and getattr(fh, "name", None) == str(queue / ".lock"):
+            competing.wait()
+        return flock(fh, operation)
+
+    monkeypatch.setattr(fcntl, "flock", coordinate)
+    if age == "interrupted":
+        ready = queue / "ready"
+        ready.mkdir()
+        jobs.write_json(ready / "state.json", {"next_attempt": (jobs._now() + timedelta(hours=1)).isoformat()})
+        with pytest.raises(InterruptedError):
+            jobs.drain()
+        monkeypatch.setattr(fcntl, "flock", flock)
+        assert jobs.drain() == {"ready": "waiting"}
+    else:
+        monkeypatch.setattr(jobs, "_process", lambda *a, **k: pytest.fail("expired job reached _process"))
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            assert list(workers.map(lambda _: jobs.drain(), range(2), timeout=5)) == [{}, {}]
+    assert not job.exists()
+
+
+def test_process_handles_a_job_removed_before_opening_its_lock(queue, monkeypatch):
+    job = queue / "ready"
+    job.mkdir()
+    original = os.open
+    monkeypatch.setattr(os, "open", lambda *args: job.rmdir() or original(*args))
+    assert jobs.process(job) == "done-live"
+
+
+@pytest.mark.parametrize("error", [BlockingIOError, FileNotFoundError], ids=["busy", "missing"])
+def test_drain_propagates_batch_errors(queue, monkeypatch, error):
+    (queue / "ready").mkdir()
+    monkeypatch.setattr(jobs, "_process", Mock(side_effect=error("batch failed")))
+    with pytest.raises(error, match="batch failed"):
+        jobs.drain()
 
 
 def test_granola_matching_its_own_recording_is_not_success(monkeypatch):
