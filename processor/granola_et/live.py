@@ -125,7 +125,7 @@ def _run(path: Path) -> str:
             else:  # the capture app renamed <id>.recording to <id> mid-step; state is still in memory
                 log.info("%s: folder renamed during a step; continuing", path.name)
         except granola.NeedsLogin:
-            _notify_login(job, state)
+            notify_login(job, state)
         except jobs.TooSoonToAsk:
             pass
         except Exception:
@@ -135,9 +135,9 @@ def _run(path: Path) -> str:
     return state["status"]
 
 
-def _notify_login(job: Path, state: dict) -> None:
+def notify_login(job: Path, state: dict) -> None:
     if not state.get("notified_login"):
-        jobs.notify("Estonian transcript is being written. Run `granola-et login` so it can reach Granola.")
+        jobs.notify("Run `granola-et login` to import the Estonian transcript into Granola.")
         state["notified_login"] = True
         jobs.save_after_failed_call(job, state)
 
@@ -208,7 +208,7 @@ def advance(job: Path, state: dict, *, stalled: Callable[[float], bool] | None =
                 raise send_error
             return True
         if isinstance(send_error, granola.NeedsLogin):
-            _notify_login(job, state)
+            notify_login(job, state)
         elif isinstance(send_error, jobs.TooSoonToAsk):
             send_error = None
         elif send_error is not None and state.get("unconfirmed") and state["unconfirmed"] is not previous_attempt:

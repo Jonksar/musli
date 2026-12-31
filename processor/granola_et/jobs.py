@@ -12,7 +12,7 @@ import logging
 import os
 import shutil
 import subprocess
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -107,8 +107,7 @@ def transcribe_job(job: Path, state: dict) -> None:
     if state.get("language") != "et":
         verdict = asr.identify(channels) if "language" in state else asr.identify_recording(channels)
         log.info("%s: language %s (%s)", job.name, verdict.language, verdict.reason)
-        state["language"] = verdict.language
-        state["language_reason"] = verdict.reason
+        state.update(language=verdict.language, language_reason=verdict.reason)
         if verdict.language != "et":
             state["status"] = "skipped"
             return
@@ -289,38 +288,53 @@ def _send_parts(job: Path, state: dict, final: bool) -> None:
         log.info("%s: imported (%s) in %d part(s) %s", job.name, state.get("outcome"), state["parts_sent"], state.get("note_url"))
 
 
+def _lock_file(lock, blocking: bool) -> None:
+    fcntl.flock(lock, fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB)
+    if not os.path.samefile(lock.fileno(), lock.name):
+        raise FileNotFoundError(lock.name)
+
+
 @contextmanager
 def job_lock(job: Path, *, blocking: bool = True):
-    """Held by live mode and batch processing. Follows the folder rename."""
-    with open(job / ".job.lock", "a") as fh:
-        fcntl.flock(fh, fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB)
+    path = job / ".job.lock"
+    with path.open("r+" if path.exists() else "a") as lock:
+        _lock_file(lock, blocking)
         yield
 
 
 @contextmanager
-def _batch_job_lock(job: Path, *, blocking: bool):
-    """Handle a missing or busy job only during lock acquisition."""
-    with ExitStack() as locks:
-        try:
-            locks.enter_context(job_lock(job, blocking=blocking))
-        except (FileNotFoundError, BlockingIOError) as exc:
-            if blocking and isinstance(exc, BlockingIOError):
-                raise
-            ready = False
-        else:
-            ready = job.exists()  # Live may have removed it while we waited on its lock file.
-        yield ready
+def _batch_job_lock(job: Path, *, wait: bool = False):
+    path = job / ".job.lock"
+    with ExitStack() as files:
+        lock = None
+        while True:
+            with queue_lock() if wait else nullcontext():
+                try:
+                    if lock is None:
+                        exists = path.exists()
+                        if not wait and not exists and expire(job):
+                            break
+                        lock = files.enter_context(path.open("r+" if exists else "a"))
+                    _lock_file(lock, False)
+                    if not wait and exists and expire(job):
+                        break
+                except BlockingIOError:
+                    if not wait:
+                        break
+                except FileNotFoundError:
+                    break
+                else:
+                    yield True
+                    return
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            fcntl.flock(lock, fcntl.LOCK_UN)
+        yield False
 
 
 def process(job: Path, force: bool = False) -> str:
     """Advance one finished job as far as it can go. Returns its status."""
-    while True:
-        with queue_lock(), _batch_job_lock(job, blocking=False) as ready:
-            if ready:
-                return _process(job, force)
-        with _batch_job_lock(job, blocking=True) as ready:
-            if not ready:
-                return "done-live"
+    with _batch_job_lock(job, wait=True) as ready:
+        return _process(job, force) if ready else "done-live"
 
 
 def retry_due(state: dict) -> bool:
@@ -333,13 +347,23 @@ def _process(job: Path, force: bool) -> str:
     state = read_json(job / "state.json")
     meta = read_json(job / "meta.json")
     state.setdefault("status", "pending")
-    if state["status"] == "listening":
+    if state["status"] == "listening":  # live processor stopped before deciding the language
         state["status"] = "pending"
     if meta.get("ended_at"):
         state["ended_at"] = local_iso(meta["ended_at"])
     if not force and not retry_due(state):
         return "waiting"
-    failure = None
+    failure = notification_error = None
+
+    def save_failure(exc: Exception) -> None:
+        nonlocal failure, notification_error
+        failure = failure or record_failure(job, state, exc)
+        write_json(job / "state.json", state)
+        if failure == "needs-login" and notification_error is None:
+            try:
+                live.notify_login(job, state)
+            except Exception as error:
+                notification_error = error
 
     def send(final: bool) -> bool:
         nonlocal failure
@@ -352,8 +376,7 @@ def _process(job: Path, force: bool) -> str:
             if final:
                 raise
         except Exception as exc:
-            failure = record_failure(job, state, exc)
-            write_json(job / "state.json", state)
+            save_failure(exc)
         return failure is None
 
     try:
@@ -368,14 +391,9 @@ def _process(job: Path, force: bool) -> str:
     except TooSoonToAsk:
         return "waiting"
     except Exception as exc:
-        failure = failure or record_failure(job, state, exc)
-        write_json(job / "state.json", state)
-    if failure == "needs-login":
-        if not state.get("notified_login"):
-            notify("An Estonian transcript is ready. Run `granola-et login` to let it import into Granola.")
-            state["notified_login"] = True
-            write_json(job / "state.json", state)
-        log.info("%s: waiting for Granola sign-in", job.name)
+        save_failure(exc)
+    if failure == "needs-login" and notification_error:
+        raise notification_error
     if failure:
         return failure
     if state["status"] in ("imported", "skipped"):
@@ -429,14 +447,7 @@ def drain() -> dict[str, str]:
     results = {}
     with queue_lock():
         for job in jobs():
-            has_lock = (job / ".job.lock").exists()
-            if not has_lock:
-                try:
-                    if expire(job):
-                        continue
-                except FileNotFoundError:
-                    continue
-            with _batch_job_lock(job, blocking=False) as ready:
-                if ready and (not has_lock or not expire(job)):
+            with _batch_job_lock(job) as ready:
+                if ready:
                     results[job.name] = _process(job, force=False)
     return results

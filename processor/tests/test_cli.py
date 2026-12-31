@@ -39,10 +39,13 @@ from granola_et import cli, config, granola, jobs
 granola.login = lambda: None
 flock = fcntl.flock
 
+target = os.environ["WAIT_FOR"]
 def announce_wait(fh, operation):
-    target = os.environ["WAIT_FOR"]
-    if operation == fcntl.LOCK_EX and fh.name == str(config.QUEUE / target):
-        print(target, file=sys.stderr, flush=True)
+    if fh.name == str(config.QUEUE / target):
+        if operation == fcntl.LOCK_EX:
+            print(target, file=sys.stderr, flush=True)
+        elif operation & fcntl.LOCK_NB and os.environ["UNLINK_LOCK"]:
+            os.unlink(fh.name)
     return flock(fh, operation)
 
 def process(job, force):
@@ -67,11 +70,10 @@ def batch_cli(tmp_path, monkeypatch):
     ready.mkdir()
     env = {"HOME": str(tmp_path), "GRANOLA_ET_HOME": str(tmp_path)}
     with ExitStack() as children:
-        def start(*args, wait_for=""):
-            child = children.enter_context(subprocess.Popen(
-                [sys.executable, "-c", BATCH_SCRIPT, *args], env={**env, "WAIT_FOR": wait_for},
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-            ))
+        def start(*args, wait_for="", unlink_lock=False):
+            env.update(WAIT_FOR=wait_for, UNLINK_LOCK="1" if unlink_lock else "")
+            child = children.enter_context(subprocess.Popen([sys.executable, "-c", BATCH_SCRIPT, *args],
+                env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True))
             children.callback(child.kill)
             if wait_for:
                 assert select([child.stderr], [], [], 5)[0], f"process never reached {wait_for}"
@@ -100,11 +102,14 @@ def test_drain_skips_busy_jobs_even_if_expired(batch_cli, command, expired):
     assert output == {"ready": "processed"}
 
 
-@pytest.mark.parametrize("pending", [False, True], ids=["removed", "pending"])
-def test_explicit_process_waits_for_live_without_blocking_another_job(batch_cli, pending):
+@pytest.mark.parametrize("outcome", ["removed", "pending", "lock unlinked"])
+def test_explicit_process_waits_for_live_without_blocking_another_job(batch_cli, outcome):
     busy, ready, start = batch_cli
+    pending, unlinked = outcome == "pending", outcome == "lock unlinked"
     with jobs.job_lock(busy):
-        waiting = start("process", busy, wait_for="busy/.job.lock")
+        waiting = start("process", busy, wait_for="busy/.job.lock", unlink_lock=unlinked)
+        if unlinked:
+            assert not (busy / ".job.lock").exists()
         assert cli_output(start("process", ready)) == "processed"
         assert waiting.poll() is None
         if pending:
@@ -112,7 +117,7 @@ def test_explicit_process_waits_for_live_without_blocking_another_job(batch_cli,
         else:
             shutil.rmtree(busy)
     assert cli_output(waiting) == ("processed" if pending else "done-live")
-    assert (busy / "processed").exists() == pending
+    assert (busy / "processed").exists() == busy.exists() == pending
 
 
 @pytest.mark.parametrize("command", ["drain", "login", "process"], ids=["drain", "login", "explicit"])

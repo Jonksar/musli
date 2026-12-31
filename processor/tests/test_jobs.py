@@ -107,35 +107,27 @@ def test_non_estonian_job_is_skipped_without_import_and_audio_is_deleted(queue, 
     assert not job.exists()
 
 
-@pytest.mark.parametrize("interrupted", [False, True], ids=["fresh", "interrupted"])
-def test_failed_batch_transcription_is_pending_until_retry(queue, estonian, monkeypatch, capsys, interrupted):
-    job = make_job(queue)
-    if interrupted:
-        jobs.write_json(job / "state.json", {"status": "listening"})
-    fake = FakeGranola()
+@pytest.mark.parametrize("failure", ["fresh", "interrupted", "upload"])
+def test_failed_job_retries_only_the_incomplete_step(queue, estonian, monkeypatch, capsys, failure):
+    fake = FakeGranola(fail_on_part=0 if failure == "upload" else None)
     monkeypatch.setattr(granola, "import_part", fake.import_part)
-
+    job = make_job(queue)
+    if failure == "interrupted":
+        jobs.write_json(job / "state.json", {"status": "listening"})
     with monkeypatch.context() as m:
-        m.setattr(asr, "transcribe", Mock(side_effect=RuntimeError("transcription unavailable")))
+        if failure != "upload":
+            m.setattr(asr, "transcribe", Mock(side_effect=RuntimeError("transcription unavailable")))
         assert jobs.process(job) == "failed"
-    assert cli.main(["status"]) == 0
-    assert capsys.readouterr().out.split()[1] == "pending"
-    assert jobs.process(job) == "waiting"
+    if failure == "upload":
+        assert not list(job.glob("*.wav")), "audio is deleted once transcribed"
+        monkeypatch.setattr(asr, "transcribe", lambda *a, **k: pytest.fail("must not re-transcribe"))
+    else:
+        assert cli.main(["status"]) == 0
+        assert capsys.readouterr().out.split()[1] == "pending"
+    assert jobs.process(job) == "waiting", "back-off is respected"
     assert jobs.process(job, force=True) == "imported"
     assert len(fake.calls) == 1
     assert not job.exists()
-
-
-def test_failure_after_transcription_retries_import_without_retranscribing(queue, estonian, monkeypatch):
-    fake = FakeGranola(fail_on_part=0)
-    monkeypatch.setattr(granola, "import_part", fake.import_part)
-    job = make_job(queue)
-    assert jobs.process(job) == "failed"
-    assert not list(job.glob("*.wav")), "audio is deleted once transcribed"
-    assert jobs.process(job) == "waiting", "back-off is respected"
-    monkeypatch.setattr(asr, "transcribe", lambda *a, **k: pytest.fail("must not re-transcribe"))
-    assert jobs.process(job, force=True) == "imported"
-    assert len(fake.calls) == 1
 
 
 def test_multi_part_import_resumes_after_crash(queue, estonian, monkeypatch):
@@ -197,63 +189,48 @@ def test_a_folder_without_a_time_in_its_name_expires_by_its_age_on_disk(queue):
     assert jobs.expire(job)
 
 
-@pytest.fixture
-def expired_folder(queue):
+@pytest.mark.parametrize("age", ["folder", "dated", "interrupted"])
+def test_drain_rechecks_expiry_after_waiting_or_interruption(queue, monkeypatch, clock, age):
     job = queue / "notes"
     job.mkdir()
     old = time.time() - 8 * 86400
     os.utime(job, (old, old))
-    return job
-
-
-@pytest.mark.parametrize("dated", [False, True], ids=["folder-age", "expires-while-waiting"])
-def test_competing_drains_check_expiry_after_waiting(queue, expired_folder, monkeypatch, clock, dated):
-    if dated:
+    if age == "dated":
         started = jobs._now() - timedelta(days=6, hours=23)
-        jobs.write_json(expired_folder / "meta.json", {"started_at": started.isoformat()})
-    monkeypatch.setattr(jobs, "_process", lambda *a, **k: pytest.fail("expired job reached _process"))
+        jobs.write_json(job / "meta.json", {"started_at": started.isoformat()})
     competing = Barrier(2, action=lambda: clock(hours=2), timeout=5)
     flock = fcntl.flock
 
     def coordinate(fh, operation):
-        if fh.name == str(queue / ".lock"):
+        if age == "interrupted":
+            if fh.name.endswith("/.job.lock"):
+                raise InterruptedError
+        elif fh.name == str(queue / ".lock"):
             competing.wait()
         return flock(fh, operation)
 
-    monkeypatch.setattr(fcntl, "flock", coordinate)
-    with ThreadPoolExecutor(max_workers=2) as workers:
-        assert list(workers.map(lambda _: jobs.drain(), range(2), timeout=5)) == [{}, {}]
-    assert not expired_folder.exists()
-
-
-def test_interrupted_drain_cannot_refresh_an_expired_folder(queue, expired_folder, monkeypatch):
-    ready = queue / "ready"
-    ready.mkdir()
-    jobs.write_json(ready / "state.json", {"next_attempt": (jobs._now() + timedelta(hours=1)).isoformat()})
-    flock = fcntl.flock
-
-    def interrupt(fh, operation):
-        if fh.name.endswith("/.job.lock"):
-            raise InterruptedError
-        return flock(fh, operation)
-
-    with monkeypatch.context() as m, pytest.raises(InterruptedError):
-        m.setattr(fcntl, "flock", interrupt)
-        jobs.drain()
-    assert jobs.drain() == {"ready": "waiting"}
-    assert not expired_folder.exists()
+    with monkeypatch.context() as m:
+        m.setattr(fcntl, "flock", coordinate)
+        if age == "interrupted":
+            ready = queue / "ready"
+            ready.mkdir()
+            jobs.write_json(ready / "state.json", {"next_attempt": (jobs._now() + timedelta(hours=1)).isoformat()})
+            with pytest.raises(InterruptedError):
+                jobs.drain()
+        else:
+            m.setattr(jobs, "_process", lambda *a, **k: pytest.fail("expired job reached _process"))
+            with ThreadPoolExecutor(max_workers=2) as workers:
+                assert list(workers.map(lambda _: jobs.drain(), range(2), timeout=5)) == [{}, {}]
+    if age == "interrupted":
+        assert jobs.drain() == {"ready": "waiting"}
+    assert not job.exists()
 
 
 def test_process_handles_a_job_removed_before_opening_its_lock(queue, monkeypatch):
     job = queue / "ready"
     job.mkdir()
-    job_lock = jobs.job_lock
-
-    def remove_before_lock(path, **kwargs):
-        path.rmdir()
-        return job_lock(path, **kwargs)
-
-    monkeypatch.setattr(jobs, "job_lock", remove_before_lock)
+    open_path = type(job).open
+    monkeypatch.setattr(type(job), "open", lambda path, mode: job.rmdir() or open_path(path, mode))
     assert jobs.process(job) == "done-live"
 
 

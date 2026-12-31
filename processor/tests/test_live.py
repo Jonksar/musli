@@ -12,7 +12,6 @@ from granola_et import asr, audio, config, granola, jobs, live
 from granola_et.transcript import Segment
 
 MIC, SYSTEM = "Microphone", "System audio"
-
 RATE = audio.RATE
 
 
@@ -27,7 +26,7 @@ def path(tmp_path, monkeypatch):
 @pytest.fixture(autouse=True)
 def clock(path, monkeypatch):
     start = jobs.job_started(path)
-    timer = SimpleNamespace(seconds=0, step=0, clips=[], sleep=Mock(side_effect=[None] * 3))
+    timer = SimpleNamespace(seconds=0, step=0, clips=[], sleep=Mock(side_effect=[None] * 3), notifications=[])
     timer.monotonic = lambda: timer.seconds
     monkeypatch.setattr(live, "time", timer)
     monkeypatch.setattr(jobs, "_now", lambda: start + timedelta(seconds=timer.seconds))
@@ -44,11 +43,9 @@ def speech(seconds, *markers, english=False, duty=2):
 
 
 def recording(path, mic, system=None, *, swap=False):
-    if swap:
-        mic, system = system, mic
-    audio.write_samples(mic, path / "mic.wav")
-    if system is not None:
-        audio.write_samples(system, path / "system.wav")
+    for name, samples in zip(("mic", "system"), (system, mic) if swap else (mic, system)):
+        if samples is not None:
+            audio.write_samples(samples, path / f"{name}.wav")
     return path
 
 
@@ -58,8 +55,7 @@ def finalize(path):
 
 
 def checkpoint(path, **values):
-    state = {"status": "live", "committed": 0, "pending": [], "title": "Test"}
-    jobs.write_json(path / "state.json", state | values)
+    jobs.write_json(path / "state.json", {"status": "live", "committed": 0, "pending": [], "title": "Test"} | values)
 
 
 def saved(job):
@@ -90,7 +86,7 @@ def note(monkeypatch, clock):
         clock.clips.append(len(samples) / RATE)
         return ("et" if samples.min() < -0.05 else "en", 0.99)
 
-    monkeypatch.setattr(jobs, "notify", Mock())
+    monkeypatch.setattr(jobs, "notify", Mock(side_effect=lambda message: clock.notifications.append(clock.seconds)))
     monkeypatch.setattr(granola, "find_title", lambda *args: "Test")
     monkeypatch.setattr(asr, "detect_language", detect)
     monkeypatch.setattr(asr, "transcribe", Mock(wraps=transcribe))
@@ -122,8 +118,7 @@ def test_sparse_audio_keeps_listening_then_skips_without_import(path, clock, not
     assert live.run(path) == "pending"
     job = path.with_suffix("")
     assert jobs.process(job) == "skipped"
-    assert not clock.clips
-    assert not note and not job.exists()
+    assert not clock.clips and not note and not job.exists()
 
 
 @pytest.mark.parametrize(("opening", "second"), [(120, 270), (300, 450)])
@@ -131,8 +126,7 @@ def test_live_note_keeps_both_languages_at_their_original_times(path, monkeypatc
     mic = np.pad(speech(120, 10, english=True), (0, (opening - 120) * RATE))
     recording(path, mic, np.zeros_like(mic))
     growth = iter(np.split((speech(150, 10) * 32767).astype("<i2"), 5))
-    checked = []
-    identify = asr.identify
+    checked, identify = [], asr.identify
 
     def check(channels, **kwargs):
         verdict = identify(channels, **kwargs)
@@ -144,10 +138,9 @@ def test_live_note_keeps_both_languages_at_their_original_times(path, monkeypatc
         if chunk is None:
             assert note == ["Microphone [00:00:10]: Hello"]
             return finalize(path)
-        with (path / "system.wav").open("ab") as f:
-            f.write(chunk.tobytes())
-        with (path / "mic.wav").open("ab") as f:
-            f.write(bytes(chunk.nbytes))
+        for name, data in (("system", chunk.tobytes()), ("mic", bytes(chunk.nbytes))):
+            with (path / f"{name}.wav").open("ab") as f:
+                f.write(data)
 
     monkeypatch.setattr(asr, "identify", check)
     clock.sleep = grow
@@ -156,24 +149,19 @@ def test_live_note_keeps_both_languages_at_their_original_times(path, monkeypatc
     assert note == ["Microphone [00:00:10]: Hello", *lines(opening + 10, speaker=SYSTEM)]
 
 
-@pytest.mark.parametrize("talk", [600, 150])
-def test_completed_live_scan_leaves_only_the_whole_recording_vote(path, clock, note, talk):
-    mic = np.pad(speech(talk, english=True), (0, (600 - talk) * RATE))
+@pytest.mark.parametrize(("talk", "padding"), [(600, (0, 0)), (150, (0, 450)), (120, (150, 180))])
+def test_completed_windows_leave_only_the_whole_recording_vote(path, clock, note, talk, padding):
+    mic = np.pad(speech(talk, english=True), np.multiply(padding, RATE))
+    if talk == 120:
+        verdict = asr.identify_recording({"mic": mic})
+        assert verdict.language == "other" and len(verdict.votes) == len(clock.clips) == 4
     job = finalize(recording(path, mic, np.zeros_like(mic)))
     assert live.run(job) == "pending"
+    if talk == 120:
+        assert len(clock.clips) == 8
     clock.clips.clear()
     assert jobs.process(job) == "skipped"
-    assert clock.clips == [30, 30, 30, 30]
-    assert not job.exists()
-
-
-def test_four_distinct_clips_vote_in_both_windows_and_the_whole_scan(path, clock, note):
-    mic = np.pad(speech(120, english=True), (150 * RATE, 180 * RATE))
-    verdict = asr.identify_recording({"mic": mic})
-    assert verdict.language == "other" and len(verdict.votes) == 4
-    assert len(clock.clips) == 4
-    assert live.run(finalize(recording(path, mic))) == "pending"
-    assert len(clock.clips) == 8
+    assert clock.clips == [30, 30, 30, 30] and not job.exists()
 
 
 def test_whole_recording_vote_combines_speech_over_five_minutes_apart(path, note):
@@ -352,8 +340,7 @@ def test_unreadable_audio_releases_the_job_for_expiry(path, monkeypatch, clock, 
     clock.sleep = sleep
     assert live.run(job) == status
     assert clock.seconds > 1800
-    assert jobs.drain() == {}
-    assert not job.exists()
+    assert jobs.drain() == {} and not job.exists()
 
 
 @pytest.mark.parametrize("failure", [None, ConnectionError, granola.NeedsLogin, granola.NotSent])
@@ -395,7 +382,7 @@ def test_delivery_recovers_while_audio_keeps_growing(path, clock, note, failure)
     block = speech(60, 5, 35)
     recording(path, np.tile(block, 2))
     checkpoint(path)
-    lookups, notifications = [], []
+    lookups = []
     clock.step = 60
 
     def grow(*args, **kwargs):
@@ -427,13 +414,12 @@ def test_delivery_recovers_while_audio_keeps_growing(path, clock, note, failure)
         finalize(path)
 
     clock.sleep = close
-    jobs.notify.side_effect = lambda message: notifications.append(clock.seconds)
     asr.transcribe.side_effect = grow
     granola.import_part.side_effect = upload
     granola.find_imports.side_effect = lookup
     assert live.run(path) == "imported"
     assert lookups == ([660, 720] if failure == "lookup" else [])
-    assert notifications == ([60] if failure == "login" else [])
+    assert clock.notifications == ([60] if failure == "login" else [])
     assert note == lines(*range(5, 960, 30))
 
 
@@ -471,16 +457,15 @@ def drain(job):
 
 @pytest.mark.parametrize("process", [jobs.process, drain])
 @pytest.mark.parametrize("failure", ["first", "later", "login", "lookup", "lost-response", "interrupt",
-                                     "asr-error", "checkpoint-write", "notification-error"])
+                                     "asr-error", "checkpoint-write", "notification-error", "login-interrupt"])
 def test_batch_catch_up_commits_remaining_audio_before_backoff(path, monkeypatch, clock, note, process, failure):
     markers = [10, 20, 310, 640]
     job = finalize(recording(path, speech(650, *markers)))
     checkpoint(job, unconfirmed=unconfirmed() if failure == "lookup" else None, attempts=int(failure == "lost-response"))
-    clock.seconds = 600
-    clock.step = 300 if failure == "lost-response" else 60
+    clock.seconds, clock.step = 600, 300 if failure == "lost-response" else 60
     failed = []
-    interrupted = failure in ("interrupt", "asr-error")
-    needs_login = failure in ("login", "notification-error")
+    interrupted = failure.endswith("interrupt") or failure == "asr-error"
+    needs_login = failure.startswith("login") or failure == "notification-error"
 
     jobs.notify.side_effect = OSError("notification unavailable") if failure == "notification-error" else None
 
@@ -489,7 +474,7 @@ def test_batch_catch_up_commits_remaining_audio_before_backoff(path, monkeypatch
             return DEFAULT
         failed.append(clock.seconds)
         if interrupted:
-            asr.transcribe.side_effect = KeyboardInterrupt if failure == "interrupt" else RuntimeError("ASR unavailable")
+            asr.transcribe.side_effect = KeyboardInterrupt if failure.endswith("interrupt") else RuntimeError("ASR unavailable")
         if needs_login:
             raise granola.NeedsLogin("sign in")
         if failure == "checkpoint-write":
@@ -501,28 +486,29 @@ def test_batch_catch_up_commits_remaining_audio_before_backoff(path, monkeypatch
 
     call = granola.find_imports if failure == "lookup" else granola.import_part
     call.side_effect = fail_once
-    if failure in ("interrupt", "notification-error"):
-        with pytest.raises(KeyboardInterrupt if failure == "interrupt" else OSError):
+    if failure.endswith("interrupt") or failure == "notification-error":
+        with pytest.raises(OSError if failure == "notification-error" else KeyboardInterrupt):
             process(job)
         assert process(job) == "waiting"
     else:
         assert process(job) == ("needs-login" if needs_login else "failed")
     call.side_effect = asr.transcribe.side_effect = None
-    assert len(failed) == 1
-    state = saved(job)
-    expected = lines(*markers)
+    failed_at, = failed
+    state, expected = saved(job), lines(*markers)
     if interrupted or failure == "checkpoint-write":
-        assert state["attempts"] == 1 and state["pending"] == expected[:2]
+        assert state["attempts"] == int(not needs_login) and state["pending"] == expected[:2]
     else:
         assert state["committed"] == 650 and note + state["pending"] == expected
     if needs_login:
+        jobs.notify.assert_called_once()
+        assert bool(state.get("notified_login")) == (failure != "notification-error")
         assert state["status_detail"] == "needs-login" and state["attempts"] == 0
     if failure in ("lost-response", "checkpoint-write"):
         assert state["unconfirmed"] and state["last_error"] == "ConnectionError: lost first response"
     if failure == "lost-response":
-        assert clock.seconds == failed[0] + 600 and state["attempts"] == 2
+        assert clock.seconds == failed_at + 600 and state["attempts"] == 2
     backoff = 1800 if needs_login else 1200 if failure == "lost-response" else 600
-    clock.seconds = failed[0] + backoff - 1
+    clock.seconds = failed_at + backoff - 1
     assert jobs.process(job) == "waiting"
     clock.seconds += 1
     assert jobs.process(job) == "imported"
