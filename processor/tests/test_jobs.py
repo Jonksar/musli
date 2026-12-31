@@ -14,7 +14,7 @@ import numpy as np
 import pytest
 from mcp import types
 
-from granola_et import asr, config, granola, jobs, live
+from granola_et import asr, cli, config, granola, jobs, live
 from granola_et.asr import LanguageVerdict
 from granola_et.transcript import MIC, SYSTEM, Segment
 
@@ -103,6 +103,28 @@ def test_non_estonian_job_is_skipped_without_import_and_audio_is_deleted(queue, 
     monkeypatch.setattr(granola, "import_part", lambda args: pytest.fail("must not import"))
     job = make_job(queue)
     assert jobs.process(job) == "skipped"
+    assert not job.exists()
+
+
+@pytest.mark.parametrize("interrupted", [False, True], ids=["fresh", "interrupted"])
+def test_failed_batch_transcription_is_pending_until_retry(queue, estonian, monkeypatch, capsys, interrupted):
+    job = make_job(queue)
+    if interrupted:
+        jobs.write_json(job / "state.json", {"status": "listening"})
+    fake = FakeGranola()
+    monkeypatch.setattr(granola, "import_part", fake.import_part)
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("transcription unavailable")
+
+    with monkeypatch.context() as m:
+        m.setattr(asr, "transcribe", fail)
+        assert jobs.process(job) == "failed"
+    assert cli.main(["status"]) == 0
+    assert capsys.readouterr().out.split()[1] == "pending"
+    assert jobs.process(job) == "waiting"
+    assert jobs.process(job, force=True) == "imported"
+    assert len(fake.calls) == 1
     assert not job.exists()
 
 

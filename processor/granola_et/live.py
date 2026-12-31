@@ -142,8 +142,9 @@ def _decide_language(job: Path, state: dict, length: float, final: bool) -> str:
     if not final:
         return verdict.language or "listening"
     # not Estonian, or unsure: the after-the-meeting pass looks at the whole recording instead
-    write_json(job / "state.json", {**state, "status": "pending"})
-    state["status"] = "pending"
+    pending = {**state, "status": "pending", "language": verdict.language, "language_reason": verdict.reason}
+    write_json(job / "state.json", pending)
+    state.update(pending)
     return "pending"
 
 

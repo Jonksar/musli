@@ -104,13 +104,14 @@ def transcribe_job(job: Path, state: dict) -> None:
         path = job / f"{name}.wav"
         if audio.ensure_readable(path):
             channels[name] = audio.load(path)
-    verdict = asr.identify_recording(channels)
-    log.info("%s: language %s (%s)", job.name, verdict.language, verdict.reason)
-    state["language"] = verdict.language
-    state["language_reason"] = verdict.reason
-    if verdict.language != "et":
-        state["status"] = "skipped"
-        return
+    if state.get("language") != "et":
+        verdict = asr.identify(channels) if "language" in state else asr.identify_recording(channels)
+        log.info("%s: language %s (%s)", job.name, verdict.language, verdict.reason)
+        state["language"] = verdict.language
+        state["language_reason"] = verdict.reason
+        if verdict.language != "et":
+            state["status"] = "skipped"
+            return
     mic = asr.transcribe(job / "mic.wav", transcript.MIC) if "mic" in channels else []
     system = asr.transcribe(job / "system.wav", transcript.SYSTEM) if "system" in channels else []
     lines = transcript.format_lines(transcript.merge(mic, system))
@@ -328,13 +329,15 @@ def _process(job: Path, force: bool) -> str:
 
     state = read_json(job / "state.json")
     meta = read_json(job / "meta.json")
-    state.setdefault("status", "listening")
+    state.setdefault("status", "pending")
+    if state["status"] == "listening":
+        state["status"] = "pending"
     if meta.get("ended_at"):
         state["ended_at"] = local_iso(meta["ended_at"])
     if not force and state.get("next_attempt") and datetime.fromisoformat(state["next_attempt"]) > _now():
         return "waiting"
     try:
-        if state["status"] in ("listening", "pending"):
+        if state["status"] == "pending":
             transcribe_job(job, state)
             write_json(job / "state.json", state)
             _delete_audio(job)  # audio is not needed once transcribed or skipped

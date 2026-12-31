@@ -142,6 +142,24 @@ def finalize(path):
     return path.rename(path.with_name(jobs.job_id(path)))
 
 
+@pytest.mark.parametrize("talk", [600, 150], ids=["negative-close", "quiet-close"])
+def test_completed_live_scan_leaves_only_the_whole_recording_vote(tmp_path, monkeypatch, few_polls, talk):
+    monkeypatch.setattr(config, "QUEUE", tmp_path)
+    path = finalize(recording(tmp_path / "20261210-120000.recording", quiet=0, talk=talk, quiet_after=600 - talk))
+    clips = []
+
+    def detect_language(clip):
+        clips.append(audio.available_seconds(clip))
+        return "en", 0.99
+
+    monkeypatch.setattr(asr, "detect_language", detect_language)
+    assert live.run(path) == "pending"
+    clips.clear()
+    assert jobs.process(path) == "skipped"
+    assert clips == [30, 30, 30, 30]
+    assert not path.exists()
+
+
 @pytest.mark.parametrize("handoff", ["growing", "final", "stalled", "pending"],
                          ids=["late-poll", "late-close", "batch-recovery", "pending-recovery"])
 def test_overdue_window_finds_speech_the_whole_recording_misses(tmp_path, monkeypatch, note, handoff):
