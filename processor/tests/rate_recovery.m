@@ -5,12 +5,13 @@
 
 enum { Tap = 11, Aggregate = 22, TapRate = 44100 };
 static Float64 nominal = 48000, blocksPerSecond = 50;
-static BOOL failRead, failRegistration, nominalOnly, lastTimed;
+static BOOL failRead, failRegistration, nominalOnly, lastTimed, sampleGap;
 static unsigned reads;
 static AudioObjectPropertyListenerBlock rateChanged, outputChanged;
 static dispatch_queue_t ioQueue;
 static AudioDeviceIOBlock inputBlock;
-static dispatch_block_t finalInput, duringStop;
+static dispatch_block_t finalInput;
+static dispatch_semaphore_t micStopped;
 static const AudioDeviceIOProcID InputProc = (AudioDeviceIOProcID)(uintptr_t)1;
 
 static OSStatus readProperty(AudioObjectID device, const AudioObjectPropertyAddress *address, UInt32 *size, void *value) {
@@ -42,7 +43,7 @@ static OSStatus createInput(AudioDeviceIOProcID *proc, AudioObjectID device, dis
 
 static OSStatus stopInput(AudioObjectID device, AudioDeviceIOProcID proc) {
     assert(device == Aggregate && proc == InputProc);
-    if (duringStop) duringStop();
+    if (micStopped) [NSThread sleepForTimeInterval:0.6];
     if (finalInput) dispatch_async(ioQueue, finalInput);
     return noErr;
 }
@@ -61,19 +62,23 @@ static OSStatus stopInput(AudioObjectID device, AudioDeviceIOProcID proc) {
 
 @interface SyntheticCapture : SystemAudioCapture @end
 @implementation SyntheticCapture
-- (BOOL)start:(NSError **)error { abort(); }
-- (void)prepare {
+- (BOOL)start:(NSError **)error {
     [self setValuesForKeysWithDictionary:@{@"tap": @(Tap), @"aggregate": @(Aggregate)}];
     AVAudioFormat *tap = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:TapRate channels:1];
     assert([self createIOProcWithFormat:*tap.streamDescription] == noErr);
     [self watchDefaultOutput];
+    return YES;
 }
 @end
 
-static dispatch_semaphore_t micStopped;
-@interface SyntheticMic : NSObject @end
-@implementation SyntheticMic
+@interface SyntheticSession : Session <CaptureSource> @end
+@implementation SyntheticSession
+- (BOOL)start:(NSError **)error { return YES; }
 - (void)stop { nominal = 48000; dispatch_semaphore_signal(micStopped); }
+- (NSArray *)captureSources {
+    SyntheticCapture *source = [[SyntheticCapture alloc] initWithWriter:[self valueForKey:@"system"]];
+    return @[@[@"mic", self], @[@"system", source]];
+}
 @end
 
 static WavWriter *mic;
@@ -81,6 +86,7 @@ static dispatch_block_t tone(AudioDeviceIOBlock input, UInt32 rate, int second, 
     return ^{
         AVAudioFormat *format = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:mic ? rate : TapRate channels:1];
         UInt32 frames = llround(rate / blocksPerSecond);
+        double hz = !input && second ? 4500 : 6500;
         AVAudioPCMBuffer *pcm = [[AVAudioPCMBuffer alloc] initWithPCMFormat:format frameCapacity:frames];
         pcm.frameLength = frames;
         AudioTimeStamp now = {0};
@@ -88,7 +94,7 @@ static dispatch_block_t tone(AudioDeviceIOBlock input, UInt32 rate, int second, 
             for (UInt32 i = 0; i < frames; i++) {
                 double t = (double)(n * frames + i) / rate;
                 BOOL voiced = marker || (t >= 0.1 && t < 0.3) || (t >= 0.6 && t < 0.8);
-                pcm.floatChannelData[0][i] = voiced ? 0.5 * sin(2 * M_PI * 6500 * t) : 0;
+                pcm.floatChannelData[0][i] = voiced ? 0.5 * sin(2 * M_PI * hz * t) : 0;
             }
             AudioTimeStamp time = { .mFlags = kAudioTimeStampSampleTimeValid | kAudioTimeStampHostTimeValid,
                 .mSampleTime = frame + n * frames, .mHostTime = [AVAudioTime hostTimeForSeconds:1 + second + (double)n / blocksPerSecond] };
@@ -96,6 +102,7 @@ static dispatch_block_t tone(AudioDeviceIOBlock input, UInt32 rate, int second, 
             if (nominalOnly || n == 3 || (n + 1 == blocksPerSecond && !lastTimed)) time.mFlags = 0;
             if (n == 20) time.mSampleTime += frames;
             if (n == 12 || n == 20) time.mHostTime += [AVAudioTime hostTimeForSeconds:0.02];
+            if (sampleGap) time = (AudioTimeStamp){.mFlags = kAudioTimeStampSampleTimeValid, .mSampleTime = frame + (n + second) * frames};
             [mic append:pcm inputTime:NULL];
             if (input) input(&now, pcm.audioBufferList, &time, pcm.mutableAudioBufferList, &now);
         }
@@ -116,22 +123,18 @@ int main(int argc, const char **argv) {
         NSURL *url = [NSURL fileURLWithPath:@(argv[2])];
         NSString *fault = @(argv[1]);
         if ([fault isEqual:@"pause"]) {
-            Session *session = [[Session alloc] initWithQueue:url error:NULL];
+            Session *session = [[SyntheticSession alloc] initWithQueue:url error:NULL];
             mic = [session valueForKey:@"mic"];
             WavWriter *system = [session valueForKey:@"system"];
-            SyntheticCapture *source = [[SyntheticCapture alloc] initWithWriter:system];
             for (int pass = 0; pass < 2; pass++) {
-                mic.paused = NO;
                 nominal = 24000;
                 failRead = YES;
-                [source prepare];
-                [[session valueForKey:@"sources"] addObjectsFromArray:@[[SyntheticMic new], source]];
-                [session setValuesForKeysWithDictionary:@{@"capturing": @YES, @"captureStart": NSDate.date}];
-                dispatch_sync(ioQueue, tone(inputBlock, nominal, 0, 0, NSMakeRange(0, 1), YES));
-                duringStop = ^{ [NSThread sleepForTimeInterval:0.03]; tone(nil, 24000, 0, 0, NSMakeRange(0, 1), YES)(); };
+                [session resume];
+                tone(nil, nominal, pass, 0, NSMakeRange(0, 1), YES)();
+                finalInput = tone(inputBlock, nominal, 0, 0, NSMakeRange(0, 1), YES);
                 micStopped = dispatch_semaphore_create(0);
                 dispatch_async([system valueForKey:@"queue"], ^{
-                    assert(!dispatch_semaphore_wait(micStopped, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 5)));
+                    assert(!dispatch_semaphore_wait(micStopped, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC)));
                     if (pass) [NSThread sleepForTimeInterval:1.1];
                 });
                 fprintf(stderr, "%.6f %.6f\n", -session.started.timeIntervalSinceNow, NSDate.date.timeIntervalSince1970);
@@ -144,7 +147,7 @@ int main(int argc, const char **argv) {
         WavWriter *writer = [[WavWriter alloc] initWithURL:url origin:origin error:NULL];
         assert(writer);
         SyntheticCapture *capture = [[SyntheticCapture alloc] initWithWriter:writer];
-        [capture prepare];
+        assert([capture start:NULL]);
         AudioObjectPropertyListenerBlock staleRate = rateChanged, staleOutput = outputChanged;
         AudioDeviceIOBlock staleInput = inputBlock;
         [capture stop];
@@ -158,12 +161,13 @@ int main(int argc, const char **argv) {
         BOOL settle = [fault hasSuffix:@"settle"], reset = [fault hasSuffix:@"reset"];
         BOOL boundary = (reset && !initial) || [fault hasSuffix:@"boundary"];
         BOOL timeout = [fault hasSuffix:@"timeout"], bytes = [fault hasSuffix:@"bytes"];
+        sampleGap = [fault containsString:@"sample"];
         lastTimed = settle || boundary;
         nominalOnly = [fault isEqual:@"nominal"] || [fault containsString:@"untimed"] || recover;
         failRegistration = [fault containsString:@"registration"];
         UInt32 firstRate = nominal = up || initial ? 24000 : 48000, before = reads;
         failRead = initial;
-        [capture prepare];
+        assert([capture start:NULL]);
         assert(reads == before + 1 && !failRead);
         blocksPerSecond = between && nominalOnly ? 40 : 50;
         UInt32 second = !initial, frame = initial || reset ? 0 : firstRate;
@@ -201,6 +205,7 @@ int main(int argc, const char **argv) {
             if (timer || [fault hasSuffix:@"stale"]) waitForRateRead();
             else if (between || settle || [fault hasSuffix:@"after"]) rateChanged(0, NULL);
             if (stale) nominal = changedRate;
+            if ([fault containsString:@"continuation"]) nominalOnly = YES;
             if (between || group || stale) dispatch_sync(ioQueue, tone(inputBlock, nominal, second, frame, NSMakeRange(count, tail ? 1 : blocksPerSecond - count), tail));
             if (settle || timeout) {
                 [[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:2.2]];

@@ -20,7 +20,9 @@ PROBE_STEP = LANGUAGE_PROBE / 2
 DetectionCache = dict[tuple[str, int, int], tuple[str, float]]
 
 
-def probe_ends(length: float, first: float = LANGUAGE_PROBE) -> Iterator[float]:
+def probe_ends(length: float, first: float = LANGUAGE_PROBE, *, early: float = 0.0) -> Iterator[float]:
+    if 0 < early < min(first, length):
+        yield early
     while first < length:
         yield first
         first += PROBE_STEP
@@ -56,9 +58,8 @@ def identify(channels: dict[str, np.ndarray], min_voiced: float = 60.0, *,
     voiced = sum(audio.voiced_seconds(s) for s in channels.values())
     if voiced < min_voiced:
         return LanguageVerdict(None, [], f"only {voiced:.0f}s of speech")
-    if cache is None:
-        cache = {}
-    votes = []
+    cache = {} if cache is None else cache
+    votes: list[tuple[str, float]] = []
     with tempfile.TemporaryDirectory() as tmp:
         for name, samples in channels.items():
             for start in audio.probe_windows(samples, count=4):

@@ -109,66 +109,67 @@ def test_sparse_audio_keeps_listening_then_skips_without_import(path, clock, not
     clip[RATE] = -0.9 if speech_per_clip else -0.001
     channel = np.tile(clip, 22)
     recording(path, channel, channel)
-
-    def close(seconds):
-        assert saved(path)["status"] == "listening"
-        finalize(path)
-
-    clock.sleep = close
-    assert live.run(path) == "pending"
-    job = path.with_suffix("")
+    clock.sleep = lambda seconds: setattr(clock, "seconds", 1801)
+    assert live.run(path) == saved(path)["status"] == "listening"
+    job = finalize(path)
+    assert live.run(job) == "pending"
     assert jobs.process(job) == "skipped"
     assert not clock.clips and not note and not job.exists()
 
 
-@pytest.mark.parametrize(("opening", "second"), [(120, 270), (300, 450)])
-def test_live_note_keeps_both_languages_at_their_original_times(path, monkeypatch, clock, note, opening, second):
-    mic = np.pad(speech(120, 10, english=True), (0, (opening - 120) * RATE))
-    recording(path, mic, np.zeros_like(mic))
-    growth = iter(np.split((speech(150, 10) * 32767).astype("<i2"), 5))
+def play_live(path, clock, note, expected, polls, mic, system=None, *, final=False):
+    def playback():
+        for end in polls:
+            recording(path, mic[:end * RATE], system[:end * RATE] if system is not None else None)
+            if final and end == polls[-1]:
+                finalize(path)
+            yield
+        assert note == expected[:1]
+        yield finalize(path)
+
+    clock.sleep.side_effect = playback()
+    clock.sleep(0)
+    assert live.run(path) == "imported" and note == expected
+
+
+@pytest.mark.parametrize(("opening", "handoff"), [(120, "on-time"), (300, "on-time"), (120, "jump"), (120, "final")])
+def test_live_note_keeps_both_languages_at_their_original_times(path, monkeypatch, clock, note, opening, handoff):
+    polls = range(opening, opening + 151, 30) if handoff == "on-time" else (120, 300)
+    mic = np.pad(speech(120, 10, english=True), (0, (polls[-1] - 120) * RATE))
+    system = np.pad(speech(150, 10), (opening * RATE, 0))
+    if handoff != "on-time":
+        system = np.concatenate([system, speech(30, english=True, duty=4)])
+        assert asr.identify({"mic": mic, "system": system}).language == "other"
+    expected = ["Microphone [00:00:10]: Hello", *lines(opening + 10, speaker=SYSTEM)]
     checked, identify = [], asr.identify
 
     def check(channels, **kwargs):
         verdict = identify(channels, **kwargs)
-        checked.append((live.available(path), {len(s) / RATE for s in channels.values()}, verdict.language))
+        checked.append((live.available(live.resolve(path)), {len(s) / RATE for s in channels.values()}, verdict.language))
         return verdict
 
-    def grow(seconds):
-        chunk = next(growth, None)
-        if chunk is None:
-            assert note == ["Microphone [00:00:10]: Hello"]
-            return finalize(path)
-        for name, data in (("system", chunk.tobytes()), ("mic", bytes(chunk.nbytes))):
-            with (path / f"{name}.wav").open("ab") as f:
-                f.write(data)
-
     monkeypatch.setattr(asr, "identify", check)
-    clock.sleep = grow
-    assert live.run(path) == "imported"
-    assert checked == [(opening, {opening}, "other"), (second, {min(second, 300)}, "et")]
-    assert note == ["Microphone [00:00:10]: Hello", *lines(opening + 10, speaker=SYSTEM)]
+    play_live(path, clock, note, expected, polls, mic, system, final=handoff == "final")
+    assert checked == [(opening, {opening}, "other"), (polls[-1], {min(opening + 150, 300)}, "et")]
 
 
-@pytest.mark.parametrize(("talk", "padding"), [(600, (0, 0)), (150, (0, 450)), (120, (150, 180))])
+@pytest.mark.parametrize(("talk", "padding"), [(600, (0, 0)), (150, (0, 450)), (120, (150, 180)), (80, None)])
 def test_completed_windows_leave_only_the_whole_recording_vote(path, clock, note, talk, padding):
-    mic = np.pad(speech(talk, english=True), np.multiply(padding, RATE))
+    if padding is None:
+        mic = np.concatenate([speech(80, 10), np.zeros(440 * RATE), speech(80, 10)])
+    else:
+        mic = np.pad(speech(talk, english=True), np.multiply(padding, RATE))
     if talk == 120:
         verdict = asr.identify_recording({"mic": mic})
         assert verdict.language == "other" and len(verdict.votes) == len(clock.clips) == 4
-    job = finalize(recording(path, mic, np.zeros_like(mic)))
+    job = finalize(recording(path, mic, np.zeros_like(mic) if padding else None))
     assert live.run(job) == "pending"
     if talk == 120:
         assert len(clock.clips) == 8
     clock.clips.clear()
-    assert jobs.process(job) == "skipped"
+    assert jobs.process(job) == ("skipped" if padding else "imported")
+    assert note == ([] if padding else lines(10, 530))
     assert clock.clips == [30, 30, 30, 30] and not job.exists()
-
-
-def test_whole_recording_vote_combines_speech_over_five_minutes_apart(path, note):
-    mic = np.concatenate([speech(80, 10), np.zeros(440 * RATE), speech(80, 10)])
-    job = finalize(recording(path, mic))
-    assert live.run(job) == "pending"
-    assert jobs.process(job) == "imported" and note == lines(10, 530)
 
 
 @pytest.mark.parametrize("handoff", ["growing", "early", "final", "stalled", "pending", "read-error", "asr-error"])
@@ -184,20 +185,10 @@ def test_overdue_window_finds_speech_the_whole_recording_misses(path, monkeypatc
                               speech(150, 10), speech(300, english=True, duty=4)])
         expected = ["Microphone [00:00:10]: Hello", *lines(310)]
     assert asr.identify({"mic": mic}).language == "other"
-    recording(path, mic[:opening * RATE])
-
     if handoff in ("growing", "early", "final"):
-        def grow(seconds):
-            if handoff == "final":
-                return finalize(recording(path, mic))
-            if live.available(path) == opening:
-                return recording(path, mic)
-            assert note == expected[:1]
-            return finalize(path)
-
-        clock.sleep = grow
-        assert live.run(path) == "imported"
-    elif handoff == "read-error":
+        return play_live(path, clock, note, expected, (opening, 750), mic, final=handoff == "final")
+    recording(path, mic[:opening * RATE])
+    if handoff == "read-error":
         def fail_once(wav, start, end):
             if (start, end) == (150, 450):
                 audio.read_range.side_effect = None

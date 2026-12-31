@@ -95,14 +95,12 @@ def _run(path: Path) -> str:
             if stalled(length):
                 break
             if state["status"] == "listening":
-                for end in asr.probe_ends(length, next_check):
+                for end in asr.probe_ends(length, next_check, early=defer_until):
                     if not final and end < min(defer_until, next_check):
                         break
                     decided = _decide_language(job, state, end, final and end == length, detections)
-                    if not final and stalled(available(job)):
+                    if decided == "pending" or (not final and stalled(available(job))):
                         return state["status"]
-                    if decided == "pending":
-                        return decided
                     if decided == "live":
                         break
                     defer_until = end + asr.PROBE_STEP if decided == "other" else 0.0

@@ -119,7 +119,7 @@ static NSString *DefaultOutputUID(void) {
 // 16 kHz mono 16-bit WAV kept aligned to wall-clock time since `origin`: gaps longer than
 // half a second (pauses, device switches, dropouts) are filled with silence.
 @interface WavWriter : NSObject
-@property BOOL paused;
+@property NSDate *cutoff;
 - (instancetype)initWithURL:(NSURL *)url origin:(NSDate *)origin error:(NSError **)error;
 - (void)append:(AVAudioPCMBuffer *)buffer inputTime:(const AudioTimeStamp *)inputTime;
 - (void)updateInputRate:(Float64)rate final:(BOOL)final;
@@ -173,14 +173,7 @@ static AVAudioPCMBuffer *CopyBuffer(AVAudioPCMBuffer *b, AVAudioFrameCount start
     return out;
 }
 
-static Float64 MeasuredInputRate(AVAudioPCMBuffer *buffer, AudioTimeStamp start, AudioTimeStamp next, Float64 nominal, BOOL *reset) {
-    UInt32 flags = start.mFlags & next.mFlags;
-    BOOL samples = flags & kAudioTimeStampSampleTimeValid, host = flags & kAudioTimeStampHostTimeValid;
-    *reset = (samples && next.mSampleTime - start.mSampleTime != buffer.frameLength) ||
-             (host && next.mHostTime <= start.mHostTime);
-    if (*reset || !samples || !host || !start.mHostTime) return 0;
-    nominal = nominal ?: buffer.format.sampleRate;
-    double measured = buffer.frameLength / [AVAudioTime secondsForHostTime:next.mHostTime - start.mHostTime];
+static Float64 RoundedRate(double measured, Float64 nominal) {
     if (fabs(measured - nominal) < nominal * 0.005) return nominal;
     static const Float64 rates[] = {8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000, 88200, 96000, 176400, 192000};
     for (size_t i = 0; i < sizeof(rates) / sizeof(*rates); i++)
@@ -207,10 +200,11 @@ static Float64 MeasuredInputRate(AVAudioPCMBuffer *buffer, AudioTimeStamp start,
 
 - (void)updateInputRate:(Float64)rate final:(BOOL)final {
     dispatch_async(_queue, ^{
+        BOOL matches = fabs(rate - self->_cadenceRate) < rate * 0.005;
+        if (!final && rate && rate == self->_nominalRate && self->_inputRate && !matches) return;
         self->_fallbackRate = self->_inputRate ?: self->_fallbackRate;
         self->_rateChanged = !final && rate && (self->_rateChanged || rate != self->_nominalRate);
         if (rate) {
-            BOOL matches = fabs(rate - self->_cadenceRate) < rate * 0.005;
             for (NSUInteger i = 0; i < self->_pending.count; i++) {
                 InputChunk *chunk = self->_pending[i];
                 if (i < self->_groupStart) chunk.rate = chunk.rate ?: chunk.fallback ?: rate;
@@ -226,9 +220,10 @@ static Float64 MeasuredInputRate(AVAudioPCMBuffer *buffer, AudioTimeStamp start,
 
 // Safe to call from a realtime callback: copies, then writes on a serial queue.
 - (void)append:(AVAudioPCMBuffer *)buffer inputTime:(const AudioTimeStamp *)inputTime {
-    if (!inputTime && self.paused) return;
+    NSDate *cutoff = self.cutoff;
+    if (!inputTime && cutoff) return;
+    NSDate *now = cutoff ?: NSDate.date;
     AVAudioPCMBuffer *copy = CopyBuffer(buffer, 0, buffer.frameLength);
-    NSDate *now = [NSDate date];
     if (!copy) return;
     if (!inputTime) {
         dispatch_async(_queue, ^{ [self write:copy endingAt:now]; });
@@ -238,21 +233,25 @@ static Float64 MeasuredInputRate(AVAudioPCMBuffer *buffer, AudioTimeStamp start,
     dispatch_async(_queue, ^{
         InputChunk *previous = self->_pending.lastObject;
         if (previous) {
-            BOOL reset;
-            Float64 measured = MeasuredInputRate(previous.buffer, previous.time, time, previous.rate, &reset);
             AVAudioFrameCount frames = previous.buffer.frameLength;
+            AudioTimeStamp start = previous.time;
+            UInt32 flags = start.mFlags & time.mFlags;
+            BOOL samples = flags & kAudioTimeStampSampleTimeValid, host = flags & kAudioTimeStampHostTimeValid;
+            BOOL reset = (samples && time.mSampleTime <= start.mSampleTime) || (host && time.mHostTime <= start.mHostTime);
+            BOOL gap = reset || (samples && time.mSampleTime - start.mSampleTime != frames);
+            double seconds = !gap && samples && host && start.mHostTime ? [AVAudioTime secondsForHostTime:time.mHostTime - start.mHostTime] : 0;
+            Float64 measured = seconds ? RoundedRate(frames / seconds, previous.rate ?: previous.buffer.format.sampleRate) : 0;
             if (measured) {
                 for (NSUInteger i = self->_groupStart; i < self->_pending.count; i++) self->_pending[i].rate = measured;
                 if (!self->_rateChanged) self->_inputRate = measured;
                 self->_cadenceRate = 0;
             }
             if (previous.rate && !self->_cadenceRate && (!self->_groupStart || self->_rateChanged)) [self writePending];
-            if (reset && !self->_rateChanged &&
-                (time.mSampleTime <= previous.time.mSampleTime || time.mHostTime <= previous.time.mHostTime)) {
+            if (reset && !self->_rateChanged) {
                 self->_fallbackRate = self->_inputRate ?: self->_fallbackRate;
                 self->_inputRate = self->_cadenceRate = 0;
             }
-            if (reset || measured || frames != copy.frameLength) self->_groupStart = self->_pending.count;
+            if (gap || measured || frames != copy.frameLength) self->_groupStart = self->_pending.count;
             if (frames && frames != copy.frameLength && previous.rate == self->_inputRate)
                 self->_cadenceRate = previous.rate * copy.frameLength / frames;
         }
@@ -584,12 +583,15 @@ static NSError *CAError(NSString *what, OSStatus status) {
 
 - (NSURL *)dirURL { return _dir; }
 
+- (NSArray *)captureSources {
+    return @[ @[ @"microphone", [[MicCapture alloc] initWithWriter:_mic] ],
+              @[ @"system audio", [[SystemAudioCapture alloc] initWithWriter:_system] ] ];
+}
+
 - (void)resume {
     if (_capturing) return;
-    _mic.paused = NO;
-    NSArray *candidates = @[ @[ @"microphone", [[MicCapture alloc] initWithWriter:_mic] ],
-                             @[ @"system audio", [[SystemAudioCapture alloc] initWithWriter:_system] ] ];
-    for (NSArray *c in candidates) {
+    _mic.cutoff = _system.cutoff = nil;
+    for (NSArray *c in self.captureSources) {
         NSError *e = nil;
         if ([c[1] start:&e]) [_sources addObject:c[1]];
         else Log(@"%@ capture failed to start: %@", c[0], e.localizedDescription);
@@ -600,8 +602,7 @@ static NSError *CAError(NSString *what, OSStatus status) {
 }
 
 - (NSDate *)pause {
-    _mic.paused = YES;
-    NSDate *end = [NSDate date];
+    NSDate *end = _system.cutoff = _mic.cutoff = NSDate.date;
     if (!_capturing) return end;
     _captured += [end timeIntervalSinceDate:_captureStart];
     for (id<CaptureSource> s in _sources.reverseObjectEnumerator) [s stop];

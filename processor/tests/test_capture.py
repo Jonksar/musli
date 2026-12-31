@@ -31,8 +31,9 @@ def rate_harness(tmp_path_factory):
     ("down-tail-reset", 1.04), ("up-tail-reset", 1.01), ("down-tail-group", 1.075), ("up-tail-group", 1.06),
     *((f"{direction}-{event}", seconds) for direction in ("down", "up") for seconds, events in [
         (2, "boundary reset listener timer untimed-listener untimed-timer untimed-failed-listener untimed-stale-listener"),
-        (1.02, "tail-before tail-after tail-queued tail-untimed tail-old tail-old-after"),
+        (1.02, "tail-before tail-after tail-queued tail-untimed tail-old tail-old-after tail-old-sample-after"),
         (1.06, "tail-gap-pair tail-gap-pair-timeout tail-stale-pair-listener tail-stale-pair-timer"),
+        (1.06, "tail-stale-pair-continuation-listener tail-stale-pair-continuation-timer"),
         (1.08, "tail-gap-pair-timer tail-gap-pair-listener"), (45.02, "tail-gap-pair-bytes"),
         (1.04, "tail-failed-listener tail-gap tail-stale"), (0.11, "initial-tail-untimed"), (0.2, "initial-tail-reset"),
     ] for event in events.split()),
@@ -68,8 +69,8 @@ def test_pause_and_finalize_preserve_both_channels(rate_harness, tmp_path):
         samples = audio.load(folder / f"{channel}.wav")
         assert len(samples) / 16000 == pytest.approx(elapsed, abs=0.01)
         assert np.max(np.abs(samples[400:-400])) < 0.01
-        for marker in (samples[:320], samples[-320:]):
-            assert peak_frequency(marker) == pytest.approx(6500, abs=100)
+        assert peak_frequency(samples[:320]) == pytest.approx(6500, abs=100)
+        assert peak_frequency(samples[-320:]) == pytest.approx(4500 if channel == "mic" else 6500, abs=100)
 
 
 def peak_frequency(samples):
