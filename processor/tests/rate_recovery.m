@@ -10,7 +10,7 @@ static unsigned reads;
 static AudioObjectPropertyListenerBlock rateChanged, outputChanged;
 static dispatch_queue_t ioQueue;
 static AudioDeviceIOBlock inputBlock;
-static dispatch_block_t finalInput;
+static dispatch_block_t finalInput, duringStop;
 static const AudioDeviceIOProcID InputProc = (AudioDeviceIOProcID)(uintptr_t)1;
 
 static OSStatus readProperty(AudioObjectID device, const AudioObjectPropertyAddress *address, UInt32 *size, void *value) {
@@ -42,6 +42,7 @@ static OSStatus createInput(AudioDeviceIOProcID *proc, AudioObjectID device, dis
 
 static OSStatus stopInput(AudioObjectID device, AudioDeviceIOProcID proc) {
     assert(device == Aggregate && proc == InputProc);
+    if (duringStop) duringStop();
     if (finalInput) dispatch_async(ioQueue, finalInput);
     return noErr;
 }
@@ -120,16 +121,17 @@ int main(int argc, const char **argv) {
             WavWriter *system = [session valueForKey:@"system"];
             SyntheticCapture *source = [[SyntheticCapture alloc] initWithWriter:system];
             for (int pass = 0; pass < 2; pass++) {
+                mic.paused = NO;
                 nominal = 24000;
                 failRead = YES;
                 [source prepare];
                 [[session valueForKey:@"sources"] addObjectsFromArray:@[[SyntheticMic new], source]];
                 [session setValuesForKeysWithDictionary:@{@"capturing": @YES, @"captureStart": NSDate.date}];
                 dispatch_sync(ioQueue, tone(inputBlock, nominal, 0, 0, NSMakeRange(0, 1), YES));
+                duringStop = ^{ [NSThread sleepForTimeInterval:0.03]; tone(nil, 24000, 0, 0, NSMakeRange(0, 1), YES)(); };
                 micStopped = dispatch_semaphore_create(0);
                 dispatch_async([system valueForKey:@"queue"], ^{
-                    if (dispatch_semaphore_wait(micStopped, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 5)))
-                        tone(nil, 24000, 0, 0, NSMakeRange(0, 1), YES)();
+                    assert(!dispatch_semaphore_wait(micStopped, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 5)));
                     if (pass) [NSThread sleepForTimeInterval:1.1];
                 });
                 fprintf(stderr, "%.6f %.6f\n", -session.started.timeIntervalSinceNow, NSDate.date.timeIntervalSince1970);
@@ -151,7 +153,7 @@ int main(int argc, const char **argv) {
         BOOL initial = [fault containsString:@"initial"], up = [fault hasPrefix:@"up"];
         BOOL stop = [fault hasPrefix:@"stop"], recover = [fault hasSuffix:@"recover"];
         BOOL timer = [fault hasSuffix:@"timer"], tail = [fault containsString:@"tail"];
-        BOOL group = [fault hasSuffix:@"group"], gap = [fault hasSuffix:@"gap"], stale = [fault hasSuffix:@"stale"];
+        BOOL group = [fault hasSuffix:@"group"], gap = [fault containsString:@"gap"], stale = [fault containsString:@"tail-stale"];
         BOOL between = timer || [fault hasSuffix:@"listener"], split = tail || between;
         BOOL settle = [fault hasSuffix:@"settle"], reset = [fault hasSuffix:@"reset"];
         BOOL boundary = (reset && !initial) || [fault hasSuffix:@"boundary"];
@@ -159,8 +161,7 @@ int main(int argc, const char **argv) {
         lastTimed = settle || boundary;
         nominalOnly = [fault isEqual:@"nominal"] || [fault containsString:@"untimed"] || recover;
         failRegistration = [fault containsString:@"registration"];
-        UInt32 firstRate = up || initial ? 24000 : 48000, before = reads;
-        nominal = firstRate;
+        UInt32 firstRate = nominal = up || initial ? 24000 : 48000, before = reads;
         failRead = initial;
         [capture prepare];
         assert(reads == before + 1 && !failRead);
@@ -187,17 +188,20 @@ int main(int argc, const char **argv) {
                 nominalOnly = !reset;
                 dispatch_sync(ioQueue, tone(inputBlock, initial ? nominal : firstRate, 0, 0, NSMakeRange(0, 1), YES));
                 if (initial && !reset) blocksPerSecond = 100;
-                if (group) { rateChanged(0, NULL); nominalOnly = NO; blocksPerSecond = nominal / 720.; }
+                if (group) { rateChanged(0, NULL); blocksPerSecond = nominal / 720.; }
+                nominalOnly = !reset && !group && ![fault containsString:@"pair"];
             }
-            dispatch_block_t first = tone(inputBlock, nominal, second, frame, NSMakeRange(0, bytes ? 1093 : 1), tail);
+            NSUInteger count = [fault containsString:@"pair"] ? 2 : 1;
+            dispatch_block_t first = tone(inputBlock, nominal, second, frame, NSMakeRange(0, bytes ? (gap ? 2200 : 1093) : count), tail);
             if ([fault hasSuffix:@"queued"]) finalInput = first;
             else dispatch_sync(ioQueue, first);
-            if ([fault containsString:@"stale"]) { nominal = firstRate; waitForRateRead(); }
-            nominal = timeout ? 0 : changedRate;
+            nominal = [fault containsString:@"stale"] ? firstRate : timeout ? 0 : changedRate;
+            if ([fault hasSuffix:@"stale-listener"]) { waitForRateRead(); nominal = changedRate; }
             failRead = [fault containsString:@"failed"];
-            if (timer) waitForRateRead();
+            if (timer || [fault hasSuffix:@"stale"]) waitForRateRead();
             else if (between || settle || [fault hasSuffix:@"after"]) rateChanged(0, NULL);
-            if (between || group || stale) dispatch_sync(ioQueue, tone(inputBlock, nominal, second, frame, NSMakeRange(1, tail ? 1 : blocksPerSecond - 1), tail));
+            if (stale) nominal = changedRate;
+            if (between || group || stale) dispatch_sync(ioQueue, tone(inputBlock, nominal, second, frame, NSMakeRange(count, tail ? 1 : blocksPerSecond - count), tail));
             if (settle || timeout) {
                 [[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:2.2]];
                 nominal = settle ? firstRate : changedRate;
@@ -220,7 +224,7 @@ int main(int argc, const char **argv) {
         if (!stop && !split && !boundary) {
             waitForRateRead();
             dispatch_sync(ioQueue, tone(inputBlock, nominal, second, frame, fullSecond, NO));
-        } else if (stop || (tail && between)) failRead = [fault containsString:@"fallback"] || !nominalOnly;
+        } else if (stop || (tail && between && !stale && !gap)) failRead = [fault containsString:@"fallback"] || !nominalOnly;
         [capture stop];
         [writer closeAt:NSDate.date];
     }

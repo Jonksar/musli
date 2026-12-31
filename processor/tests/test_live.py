@@ -97,11 +97,9 @@ def note(monkeypatch, clock):
     monkeypatch.setattr(granola, "find_imports", Mock(return_value=[]))
     monkeypatch.setattr(granola, "read_transcript", Mock(return_value="Microphone: Tere"))
     yield received
-    for part in parts[:-1]:
-        assert part["more_parts"] is True and "meeting_ended_at" not in part
+    assert all(p["more_parts"] is True and "meeting_ended_at" not in p for p in parts[:-1])
     assert all(part["upload_id"] == "u" for part in parts[1:])
-    if parts:
-        assert parts[-1]["meeting_ended_at"] and "more_parts" not in parts[-1]
+    assert not parts or (parts[-1]["meeting_ended_at"] and "more_parts" not in parts[-1])
 
 
 @pytest.mark.parametrize("speech_per_clip", [0, 5])
@@ -170,8 +168,7 @@ def test_whole_recording_vote_combines_speech_over_five_minutes_apart(path, note
     mic = np.concatenate([speech(80, 10), np.zeros(440 * RATE), speech(80, 10)])
     job = finalize(recording(path, mic))
     assert live.run(job) == "pending"
-    assert jobs.process(job) == "imported"
-    assert note == lines(10, 530)
+    assert jobs.process(job) == "imported" and note == lines(10, 530)
 
 
 @pytest.mark.parametrize("handoff", ["growing", "early", "final", "stalled", "pending", "read-error", "asr-error"])
@@ -243,46 +240,38 @@ def test_partial_channel_keeps_the_longer_channel_vote_and_tail(path, note, acti
             checkpoint(path)
     recording(path, long, short, swap=active == SYSTEM)
     assert live.available(path) == len(short) / RATE
-    assert process(finalize(path)) == "imported"
-    assert note == expected
+    assert process(finalize(path)) == "imported" and note == expected
 
 
-@pytest.mark.parametrize("silent", [False, True])
-def test_rename_during_negative_language_check_or_silent_close(path, monkeypatch, silent):
-    mic = np.zeros(20 * RATE) if silent else speech(150, english=True)
-    recording(path, mic, np.zeros_like(mic))
-    jobs.write_json(path / "meta.json", {"id": jobs.job_id(path)})
-    if silent:
-        checkpoint(path, committed=20)
-
-    def rename(*args, **kwargs):
-        if path.exists():
-            finalize(path)
-        return asr.LanguageVerdict("other", [], "synthetic")
-
-    monkeypatch.setattr(jobs if silent else asr, "send_lines" if silent else "identify", rename)
-    assert live.run(path) == ("skipped" if silent else "pending")
-    job = path.with_suffix("")
-    assert not job.exists() if silent else saved(job)["status"] == "pending"
-
-
-@pytest.mark.parametrize("phase", ["language", "transcription"])
-def test_rename_between_channels_keeps_both_markers_at_their_original_times(path, monkeypatch, note, phase):
-    recording(path, speech(150, 2, english=True), speech(150, 11))
-    module, name = (audio, "read_range") if phase == "language" else (asr, "transcribe")
+@pytest.mark.parametrize("phase", ["negative", "silent", "language", "transcription"])
+def test_rename_preserves_language_decision_and_both_channels(path, monkeypatch, note, phase):
+    silent = phase == "silent"
+    if phase in ("negative", "silent"):
+        mic = np.zeros(20 * RATE) if silent else speech(150, english=True)
+        recording(path, mic, np.zeros_like(mic))
+        jobs.write_json(path / "meta.json", {"id": jobs.job_id(path)})
+        if silent:
+            checkpoint(path, committed=20)
+        module, name = (jobs, "send_lines") if silent else (asr, "identify")
+    else:
+        recording(path, speech(150, 2, english=True), speech(150, 11))
+        module, name = (audio, "read_range") if phase == "language" else (asr, "transcribe")
     original = getattr(module, name)
 
-    def rename_after_first_channel(*args, **kwargs):
+    def rename(*args, **kwargs):
         result = original(*args, **kwargs)
         if path.exists():
             finalize(path)
         return result
 
-    checked = Mock(wraps=asr.identify)
-    monkeypatch.setattr(module, name, rename_after_first_channel)
-    monkeypatch.setattr(asr, "identify", checked)
-    assert live.run(path) == "imported"
-    for call in checked.call_args_list:
+    monkeypatch.setattr(module, name, rename)
+    monkeypatch.setattr(asr, "identify", Mock(wraps=asr.identify))
+    assert live.run(path) == {"silent": "skipped", "negative": "pending"}.get(phase, "imported")
+    if phase in ("negative", "silent"):
+        job = path.with_suffix("")
+        assert not job.exists() if silent else saved(job)["status"] == "pending"
+        return
+    for call in asr.identify.call_args_list:
         channels = call.args[0]
         assert set(channels) == {"mic", "system"}
         assert channels["mic"][int(2.25 * RATE)] >= 0.8 and channels["system"][int(11.25 * RATE)] <= -0.8
@@ -337,8 +326,7 @@ def test_unreadable_audio_releases_the_job_for_expiry(path, monkeypatch, clock, 
     monkeypatch.setattr(audio, "open", Mock(side_effect=OSError), raising=False)
     clock.sleep = sleep
     assert live.run(job) == status
-    assert clock.seconds > 1800
-    assert jobs.drain() == {} and not job.exists()
+    assert clock.seconds > 1800 and jobs.drain() == {} and not job.exists()
 
 
 @pytest.mark.parametrize("failure", [None, ConnectionError, granola.NeedsLogin, granola.NotSent])
@@ -371,8 +359,7 @@ def test_a_long_quiet_start_is_caught_up_without_waiting(path, clock, note, fail
     granola.import_part.side_effect = fail_upload if failure else None
     clock.sleep = grow
     grow(0)
-    assert live.run(path) == "imported"
-    assert note == expected
+    assert live.run(path) == "imported" and note == expected
 
 
 @pytest.mark.parametrize("failure", ["lookup", "first", "later", "login"])
@@ -380,32 +367,30 @@ def test_delivery_recovers_while_audio_keeps_growing(path, clock, note, failure)
     block = speech(60, 5, 35)
     recording(path, np.tile(block, 2))
     checkpoint(path)
-    lookups = []
-    clock.step = 60
+    lookups, retries = [], []
+    failed_attempt = 2 if failure == "later" else 1
 
     def grow(*args, **kwargs):
-        if path.exists() and clock.seconds < 840:
+        clock.step = 60 if path.exists() and clock.seconds < 840 else 0
+        if clock.step:
             with (path / "mic.wav").open("ab") as wav:
                 wav.write((block * 32767).astype("<i2").tobytes())
-        else:
-            clock.step = 0
         return DEFAULT
 
     def upload(args):
         attempt = granola.import_part.call_count
-        failed = 2 if failure == "later" else 1
-        if attempt == failed:
+        if attempt == failed_attempt:
             error = {"login": granola.NeedsLogin, "first": granola.NotSent}.get(failure, ConnectionError)
             raise error("upload failed")
-        if attempt == failed + 1:
-            assert path.exists() and live.available(path) - saved(path)["committed"] >= 25
+        if attempt == failed_attempt + 1:
+            retries.append(live.available(path) - saved(path)["committed"] if path.exists() else None)
         return DEFAULT
 
     def lookup(*args):
         lookups.append(clock.seconds)
         if len(lookups) == 1:
             raise ConnectionError("lookup failed")
-        return []
+        return DEFAULT
 
     def close(seconds):
         assert clock.seconds == 840 and note
@@ -416,6 +401,8 @@ def test_delivery_recovers_while_audio_keeps_growing(path, clock, note, failure)
     granola.import_part.side_effect = upload
     granola.find_imports.side_effect = lookup
     assert live.run(path) == "imported"
+    backlog, = retries
+    assert backlog is not None and backlog >= 25
     assert lookups == ([660, 720] if failure == "lookup" else [])
     assert clock.notifications == ([60] if failure == "login" else [])
     assert note == lines(*range(5, 960, 30))
@@ -425,12 +412,11 @@ def test_delivery_recovers_while_audio_keeps_growing(path, clock, note, failure)
 def test_slow_catch_up_confirms_at_ten_minutes_and_closes_only_the_last_part(path, clock, note, mode):
     growing = mode == "growing"
     duration = 240 if growing else 960
-    markers = [10, 20, 150, 220] if growing else [10, 20, 150, 220, 640, 940]
+    markers = [10, 20, 150, 220] + ([] if growing else [640, 940])
     recording(path, speech(duration, *markers))
     checkpoint(path)
     job = path if growing else finalize(path)
-    clock.step = 300
-    lookups = []
+    clock.step, lookups = 300, []
     granola.find_imports.side_effect = lambda *a: lookups.append((clock.seconds, saved(job)["committed"])) or []
     clock.sleep.side_effect = lambda seconds: finalize(path)
     granola.import_part.side_effect = chain([ConnectionError("lost first response")], repeat(DEFAULT))
@@ -504,28 +490,25 @@ def test_batch_catch_up_commits_remaining_audio_before_backoff(path, monkeypatch
     clock.seconds = failed_at + backoff - 1
     assert jobs.process(job) == "waiting"
     clock.seconds += 1
-    assert jobs.process(job) == "imported"
-    assert note == expected
+    assert jobs.process(job) == "imported" and note == expected
 
 
 @pytest.mark.parametrize("process", [live.run, jobs.process, drain])
 @pytest.mark.parametrize("tail", [None, MIC, SYSTEM], ids=["partial", "whole-mic", "whole-system"])
 def test_final_audio_is_committed_before_confirming_a_whole_note(path, clock, note, process, tail):
-    first = lines(1)
     if tail:
         long = np.pad(speech(60, 20), (720 * RATE, 0))
         recording(path, long, np.zeros(120 * RATE), swap=tail == SYSTEM)
         granola.find_imports.return_value = ["closed"]
     else:
         recording(path, speech(650, 640))
-    checkpoint(path, committed=120 if tail else 10, pending=first, whole=bool(tail))
-    expected = first + (lines(740, speaker=tail) if tail else lines(640))
+    checkpoint(path, committed=120 if tail else 10, pending=lines(1), whole=bool(tail))
+    expected = lines(1, 640) if not tail else lines(1) + lines(740, speaker=tail)
     clock.seconds = 600 if tail else 0
     job = finalize(path)
 
     def resume(seconds):
-        assert saved(job)["committed"] == 650 and saved(job)["pending"] == expected
-        assert not note
+        assert saved(job)["committed"] == 650 and saved(job)["pending"] == expected and not note
         granola.find_imports.assert_not_called()
         clock.seconds += 600
 
