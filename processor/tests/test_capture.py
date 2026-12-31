@@ -57,11 +57,15 @@ def test_nominal_rate_preserves_pitch_and_timing(rate_harness, tmp_path, directi
 @pytest.mark.parametrize(("event", "duration"), [
     ("recover-listener", 0.10), ("recover-timer", 0.10), ("recover-final", 0.10),
     ("fallback-time", 0.10), ("fallback-size", 1_048_576 / 44_100), ("fallback-stop", 0.10),
-], ids=["listener", "timer", "final-read", "time-limit", "size-limit", "stop"])
-def test_initially_unknown_audio_keeps_pitch_and_length(rate_harness, tmp_path, event, duration):
+    *((f"{direction}-{event}", 1.10) for direction in ("down", "up")
+      for event in ("recover-final", "recover-unchanged", "fallback-time", "fallback-stop")),
+    ("down-fallback-size", 1 + 1_048_576 / 48_000), ("up-fallback-size", 1 + 1_048_576 / 24_000),
+])
+def test_unknown_audio_keeps_pitch_and_length(rate_harness, tmp_path, event, duration):
     samples = record(rate_harness, tmp_path, event)
     assert len(samples) / 16000 == pytest.approx(duration, abs=0.004)
-    for marker in (samples[80:240], samples[-240:-80]):
+    start = 16000 if event.startswith(("down-", "up-")) else 0
+    for marker in (samples[start + 80:start + 240], samples[-240:-80]):
         assert peak_frequency(marker) == pytest.approx(6500, abs=100)
 
 

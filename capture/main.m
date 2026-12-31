@@ -135,7 +135,7 @@ static NSString *DefaultOutputUID(void) {
     AVAudioFormat *_converterSource;
     NSMutableArray<InputChunk *> *_pending;
     NSUInteger _pendingBytes;
-    Float64 _inputRate;
+    Float64 _inputRate, _lastGoodRate;
     BOOL _closed;
 }
 
@@ -175,7 +175,7 @@ static AVAudioPCMBuffer *CopyBuffer(AVAudioPCMBuffer *b, AVAudioFrameCount start
 - (void)writePending:(NSDate *)cutoff {
     for (InputChunk *chunk in _pending.reverseObjectEnumerator) {
         if (!chunk.end && !cutoff) return;
-        if (!chunk.rate) chunk.rate = chunk.buffer.format.sampleRate;
+        if (!chunk.rate) chunk.rate = _lastGoodRate ?: chunk.buffer.format.sampleRate;
         if (chunk.end) continue;
         chunk.end = cutoff;
         cutoff = [cutoff dateByAddingTimeInterval:-(chunk.buffer.frameLength / chunk.rate)];
@@ -190,13 +190,14 @@ static AVAudioPCMBuffer *CopyBuffer(AVAudioPCMBuffer *b, AVAudioFrameCount start
 - (void)updateInputRate:(Float64)rate final:(BOOL)final {
     NSDate *cutoff = final ? self.cutoff : nil;
     dispatch_async(_queue, ^{
+        self->_inputRate = rate;
         if (rate) {
-            self->_inputRate = rate;
+            self->_lastGoodRate = rate;
             for (InputChunk *chunk in self->_pending)
                 if (!chunk.rate) chunk.rate = rate;
         }
         if (rate || final) [self writePending:cutoff];
-        if (final) self->_inputRate = 0;
+        if (final) self->_inputRate = self->_lastGoodRate = 0;
     });
 }
 

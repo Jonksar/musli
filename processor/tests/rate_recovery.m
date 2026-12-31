@@ -142,13 +142,15 @@ static int pauseTest(NSURL *url) {
     return [session finalizeWithReason:@"test"] ? 0 : 1;
 }
 
-static void startup(NSString *event) {
-    BOOL fallback = [event hasPrefix:@"fallback"];
-    UInt32 rate = fallback ? TapRate : 24000;
+static void sendMarker(NSString *event, UInt32 rate) {
     if ([event isEqual:@"fallback-size"])
         dispatch_sync(ioQueue, ^{ emit(inputBlock, rate, 1048576, 1, 6500, NoTimestamp, 0); });
     else sendTone(rate, 5, 6500, NoTimestamp, 0);
     if ([event isEqual:@"fallback-time"]) [NSThread sleepForTimeInterval:2.2];
+}
+
+static void startup(NSString *event) {
+    sendMarker(event, [event hasPrefix:@"fallback"] ? TapRate : 24000);
     nominal = [event isEqual:@"fallback-stop"] ? 0 : 24000;
     if ([event isEqual:@"recover-listener"]) {
         rateChanged(0, NULL);
@@ -163,6 +165,20 @@ static void transition(NSString *event, UInt32 firstRate) {
     UInt32 rate = firstRate == 48000 ? 24000 : 48000;
     sendTone(firstRate, 50, Pulses, NoTimestamp, 0);
     nominal = rate;
+    BOOL fallback = [event hasPrefix:@"fallback"];
+    BOOL unchanged = [event isEqual:@"recover-unchanged"];
+    if (fallback || [event hasPrefix:@"recover-"]) {
+        if (unchanged) nominal = firstRate;
+        failRead = YES;
+        rateChanged(0, NULL);
+        sendMarker(event, fallback || unchanged ? firstRate : rate);
+        if (unchanged) {
+            rateChanged(0, NULL);
+            nominal = rate;
+        }
+        failRead = [event isEqual:@"fallback-stop"];
+        return;
+    }
     BOOL timer = [event hasSuffix:@"timer"];
     BOOL transient = [event hasPrefix:@"failed-"];
     if (transient) {
@@ -170,7 +186,11 @@ static void transition(NSString *event, UInt32 firstRate) {
         if (timer) waitForRateRead();
         else rateChanged(0, NULL);
         AudioTimeStamp stale = {.mSampleTime = 0, .mHostTime = 1, .mFlags = kAudioTimeStampSampleHostTimeValid};
-        sendTone(firstRate, 1, 6500, stale, 0);
+        sendTone(rate, 1, 6500, stale, 0);
+        if (!timer) {
+            failRead = YES;
+            rateChanged(0, NULL);
+        }
     }
     if (timer) waitForRateRead();
     else rateChanged(0, NULL);
