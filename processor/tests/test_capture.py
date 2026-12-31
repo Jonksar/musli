@@ -33,7 +33,7 @@ def rate_harness(tmp_path_factory):
         (1.02, "tail-before tail-after tail-queued tail-untimed tail-old tail-old-after tail-old-sample-after"),
         (1.06, "tail-gap-pair tail-gap-pair-timeout tail-stale-pair-listener tail-stale-pair-timer"),
         (1.06, "tail-stale-pair-continuation-listener tail-stale-pair-continuation-timer"),
-        (1.06, "tail-stale-pair-failed-listener tail-stale-pair-failed-timer"),
+        (2.04, "tail-stale-pair-registration-return-timer"), (1.06, "tail-stale-pair-failed-listener tail-stale-pair-failed-timer"),
         (1.08 if direction == "up" else 1.05, "tail-stale-pair-failed-return-listener tail-stale-pair-failed-return-timer"),
         (1.08, "tail-gap-pair-timer tail-gap-pair-listener"), (45.02, "tail-gap-pair-bytes"),
         (1.04, "tail-failed-listener tail-gap tail-stale"), (0.11, "initial-tail-untimed"), (0.2, "initial-tail-reset"),
@@ -43,7 +43,7 @@ def test_aggregate_rate_preserves_tone_and_timing(rate_harness, tmp_path, fault,
     wav = tmp_path / "tone.wav"
     subprocess.run([rate_harness, fault, wav], check=True, timeout=15)
     samples = audio.load(wav)
-    seconds = 1 if fault.endswith("bytes") else int(duration)
+    seconds = min(1, int(duration)) if "-tail-" in fault else int(duration)
     assert len(samples) / 16000 == pytest.approx(duration, abs=0.008)
     if seconds and fault.endswith(("boundary", "reset")):
         assert peak_frequency(samples[15680:16000]) == pytest.approx(6500, abs=100)

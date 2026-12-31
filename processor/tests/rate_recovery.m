@@ -88,7 +88,6 @@ static dispatch_block_t tone(AudioDeviceIOBlock input, UInt32 rate, int second, 
         UInt32 frames = llround(rate / blocksPerSecond);
         AVAudioPCMBuffer *pcm = [[AVAudioPCMBuffer alloc] initWithPCMFormat:format frameCapacity:frames];
         pcm.frameLength = frames;
-        AudioTimeStamp now = {0};
         for (NSUInteger n = blocks.location; n < NSMaxRange(blocks); n++) {
             double hz = !input && second ? 4500 : mic && n ? 5500 : 6500;
             for (UInt32 i = 0; i < frames; i++) {
@@ -96,7 +95,7 @@ static dispatch_block_t tone(AudioDeviceIOBlock input, UInt32 rate, int second, 
                 BOOL voiced = marker || (t >= 0.1 && t < 0.3) || (t >= 0.6 && t < 0.8);
                 pcm.floatChannelData[0][i] = voiced ? 0.5 * sin(2 * M_PI * hz * t) : 0;
             }
-            AudioTimeStamp time = { .mFlags = kAudioTimeStampSampleTimeValid | kAudioTimeStampHostTimeValid,
+            AudioTimeStamp now = {0}, time = { .mFlags = kAudioTimeStampSampleTimeValid | kAudioTimeStampHostTimeValid,
                 .mSampleTime = frame + n * frames, .mHostTime = [AVAudioTime hostTimeForSeconds:1 + second + (double)n / blocksPerSecond] };
             if (n == 12) time.mFlags = kAudioTimeStampHostTimeValid;
             if (nominalOnly || n == 3 || (n + 1 == blocksPerSecond && !lastTimed)) time.mFlags = 0;
@@ -203,15 +202,14 @@ int main(int argc, const char **argv) {
             BOOL failed = failRead = [fault containsString:@"failed"];
             if (timer || [fault hasSuffix:@"stale"]) waitForRateRead();
             else if (between || settle || [fault hasSuffix:@"after"]) rateChanged(0, NULL);
-            if ([fault containsString:@"continuation"] || (stale && failed)) nominalOnly = YES;
-            if (returning) {
-                blocksPerSecond = up ? 25 : 100;
-                changedRate = firstRate;
-            }
-            if (between || group || stale) dispatch_sync(ioQueue, tone(inputBlock, changedRate, second, frame, NSMakeRange(count, tail ? 1 : blocksPerSecond - count), tail));
+            if ([fault containsString:@"continuation"] || returning || (stale && failed)) nominalOnly = YES;
+            if (returning) blocksPerSecond = up ? 25 : 100;
+            NSUInteger length = returning && !failed ? blocksPerSecond : tail ? 1 : blocksPerSecond - count;
+            if (between || group || stale)
+                dispatch_sync(ioQueue, tone(inputBlock, returning ? firstRate : changedRate, second, frame, NSMakeRange(count, length), tail));
             if (stale && failed) rateChanged(0, NULL);
             if (settle || timeout) [[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:2.2]];
-            nominal = settle ? firstRate : changedRate;
+            nominal = settle || returning ? firstRate : changedRate;
         } else {
             dispatch_sync(ioQueue, tone(inputBlock, nominal, second++, frame, fullSecond, NO));
             frame += nominal;

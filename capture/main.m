@@ -242,6 +242,7 @@ static Float64 RoundedRate(double measured, Float64 nominal) {
     AudioTimeStamp time = *inputTime;
     dispatch_async(_queue, ^{
         InputChunk *previous = self->_pending.lastObject;
+        BOOL needsRate = self->_inputRate && self->_inputRate != self->_nominalRate;
         if (previous) {
             AVAudioFrameCount frames = previous.buffer.frameLength;
             AudioTimeStamp start = previous.time;
@@ -251,19 +252,20 @@ static Float64 RoundedRate(double measured, Float64 nominal) {
             BOOL gap = reset || (samples && time.mSampleTime - start.mSampleTime != frames);
             double seconds = !gap && samples && host && start.mHostTime ? [AVAudioTime secondsForHostTime:time.mHostTime - start.mHostTime] : 0;
             Float64 measured = seconds ? RoundedRate(frames / seconds, previous.rate ?: previous.buffer.format.sampleRate) : 0;
+            needsRate = reset || (needsRate && !measured);
             if (measured) {
                 for (NSUInteger i = self->_groupStart; i < self->_pending.count; i++) self->_pending[i].rate = measured;
                 if (!self->_rateChanged) self->_inputRate = measured;
                 self->_cadenceRate = 0;
             }
             if (previous.rate && !self->_cadenceRate && (!self->_groupStart || self->_rateChanged)) [self writePending:nil];
-            if (reset && !self->_rateChanged) {
-                self->_fallbackRate = self->_inputRate ?: self->_fallbackRate;
-                self->_inputRate = self->_cadenceRate = 0;
-            }
-            if (gap || measured || frames != copy.frameLength) self->_groupStart = self->_pending.count;
+            if (gap || needsRate || measured || frames != copy.frameLength) self->_groupStart = self->_pending.count;
             if (frames && frames != copy.frameLength && previous.rate == self->_inputRate)
                 self->_cadenceRate = previous.rate * copy.frameLength / frames;
+        }
+        if (needsRate && !self->_rateChanged) {
+            self->_fallbackRate = self->_inputRate ?: self->_fallbackRate;
+            self->_inputRate = self->_cadenceRate = 0;
         }
         self->_rateChanged = NO;
         InputChunk *chunk = [InputChunk new];
