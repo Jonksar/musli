@@ -12,7 +12,7 @@ import logging
 import os
 import shutil
 import subprocess
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -287,21 +287,37 @@ def _send_parts(job: Path, state: dict, final: bool) -> None:
 
 
 @contextmanager
-def job_lock(job: Path):
-    """Held by the live processor for the whole meeting and by `process`; follows the folder rename."""
+def job_lock(job: Path, *, blocking: bool = True):
+    """Held by live mode and batch processing. Follows the folder rename."""
     with open(job / ".job.lock", "a") as fh:
-        fcntl.flock(fh, fcntl.LOCK_EX)
+        fcntl.flock(fh, fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB)
         yield
+
+
+@contextmanager
+def _batch_job_lock(job: Path, *, blocking: bool):
+    """Acquire the job lock before the queue lock, handling races only during acquisition."""
+    with ExitStack() as locks:
+        try:
+            locks.enter_context(job_lock(job, blocking=blocking))
+        except FileNotFoundError:
+            ready = False
+        except BlockingIOError:
+            if blocking:
+                raise
+            ready = False
+        else:
+            ready = job.exists()  # Live may have removed it while we waited on its lock file.
+        yield ready
 
 
 def process(job: Path, force: bool = False) -> str:
     """Advance one finished job as far as it can go. Returns its status."""
-    if not job.exists():
-        return "done-live"
-    with job_lock(job):
-        if not job.exists():  # the live processor finished and removed it while we waited
+    with _batch_job_lock(job, blocking=True) as ready:
+        if not ready:
             return "done-live"
-        return _process(job, force)
+        with queue_lock():
+            return _process(job, force)
 
 
 def _process(job: Path, force: bool) -> str:
@@ -357,7 +373,7 @@ def jobs() -> list[Path]:
     return sorted(p for p in config.QUEUE.iterdir() if p.is_dir() and not p.name.endswith(".recording"))
 
 
-def _recorded_at(job: Path) -> datetime:
+def _recorded_at(job: Path, *, fallback_mtime: float | None = None) -> datetime:
     """When the recording started. One recovered after a crash has no started_at, only its folder name."""
     try:
         return datetime.fromisoformat(read_json(job / "meta.json")["started_at"])
@@ -366,11 +382,12 @@ def _recorded_at(job: Path) -> datetime:
     try:
         return job_started(job)
     except ValueError:  # last resort: every attempt rewrites state.json, which makes the folder look new
-        return datetime.fromtimestamp(job.stat().st_mtime, timezone.utc)
+        mtime = job.stat().st_mtime if fallback_mtime is None else fallback_mtime
+        return datetime.fromtimestamp(mtime, timezone.utc)
 
 
-def expire(job: Path) -> bool:
-    age = _now() - _recorded_at(job)
+def expire(job: Path, *, fallback_mtime: float | None = None) -> bool:
+    age = _now() - _recorded_at(job, fallback_mtime=fallback_mtime)
     if age > timedelta(days=config.JOB_TTL_DAYS):
         shutil.rmtree(job, ignore_errors=True)
         log.warning("%s: expired after %d days without import, removed", job.name, age.days)
@@ -381,6 +398,12 @@ def expire(job: Path) -> bool:
 def drain() -> dict[str, str]:
     results = {}
     for job in jobs():
-        if not expire(job):
-            results[job.name] = process(job)
+        try:
+            mtime = job.stat().st_mtime  # Creating .job.lock can change the fallback age.
+        except FileNotFoundError:
+            continue
+        with _batch_job_lock(job, blocking=False) as ready:
+            if ready and not expire(job, fallback_mtime=mtime):
+                with queue_lock():
+                    results[job.name] = _process(job, force=False)
     return results

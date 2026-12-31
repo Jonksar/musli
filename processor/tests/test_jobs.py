@@ -174,6 +174,42 @@ def test_a_folder_without_a_time_in_its_name_expires_by_its_age_on_disk(queue):
     assert jobs.expire(job)
 
 
+def test_drain_preserves_the_expiry_age_when_creating_a_job_lock(queue, monkeypatch):
+    job = queue / "notes"
+    job.mkdir()
+    old = time.time() - 8 * 86400
+    os.utime(job, (old, old))
+    monkeypatch.setattr(jobs, "_process", lambda *a, **k: pytest.fail("expired job reached _process"))
+
+    assert jobs.drain() == {}
+    assert not job.exists()
+
+
+def test_process_handles_a_job_removed_before_opening_its_lock(queue, monkeypatch):
+    job = queue / "ready"
+    job.mkdir()
+    job_lock = jobs.job_lock
+
+    def remove_before_lock(path, **kwargs):
+        path.rmdir()
+        return job_lock(path, **kwargs)
+
+    monkeypatch.setattr(jobs, "job_lock", remove_before_lock)
+    assert jobs.process(job) == "done-live"
+
+
+@pytest.mark.parametrize("error", [BlockingIOError, FileNotFoundError])
+def test_drain_propagates_batch_errors(queue, monkeypatch, error):
+    (queue / "ready").mkdir()
+
+    def fail(job, force):
+        raise error("batch failed")
+
+    monkeypatch.setattr(jobs, "_process", fail)
+    with pytest.raises(error, match="batch failed"):
+        jobs.drain()
+
+
 def test_granola_matching_its_own_recording_is_not_success(monkeypatch):
     monkeypatch.setattr(granola, "call", lambda tool, args, interactive=False: '{"outcome": "existing_meeting"}')
     with pytest.raises(RuntimeError, match="existing_meeting"):

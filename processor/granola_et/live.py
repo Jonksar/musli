@@ -1,9 +1,10 @@
 """Live mode: transcribe a recording while it is still being made and stream it into Granola.
 
 The capture app starts `granola-et live <queue>/<id>.recording` when Granola starts recording.
-Once about a minute of speech is in, the language is checked, and again every 5 minutes until it is
-Estonian or the recording ends. If Estonian, the growing WAVs are transcribed in 15-60 s pieces
-cut at pauses, and each piece is sent as a part of one Granola note.
+Once about a minute of speech is in, the language is checked. After an "other" verdict, the next
+probe runs after 150 seconds of new audio, overlapping the five-minute windows. If Estonian,
+the growing WAVs are transcribed in 15-60 s pieces cut at pauses, and each piece is sent as a part
+of one Granola note.
 When the capture app finalizes the session (writes meta.json and renames the folder), the rest is
 transcribed and the last part closes the note. If this process stops early, `granola-et process`
 finishes the job from the saved state.
@@ -86,7 +87,7 @@ def _run(path: Path) -> str:
             if state["status"] == "listening" and (final or length >= next_check):
                 decided = _decide_language(job, state, length, final)
                 if decided == "other":
-                    next_check = length + LANGUAGE_PROBE
+                    next_check = length + LANGUAGE_PROBE / 2
                 if decided == "pending":  # not Estonian or unsure: the after-the-meeting pass decides
                     return decided
             if state["status"] == "live" and final:

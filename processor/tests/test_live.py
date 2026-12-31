@@ -66,22 +66,22 @@ def test_speech_too_thin_to_judge_keeps_listening_until_it_ends(tmp_path, decide
 
 
 def test_a_start_in_another_language_can_still_go_live(tmp_path, monkeypatch):
-    path = recording(tmp_path / "20261210-120000.recording", quiet=0, talk=150)
-    minute = {c: (path / f"{c}.wav").read_bytes()[-60 * RATE * 2 :] for c in live.CHANNELS}
+    path = recording(tmp_path / "20261210-120000.recording", quiet=0, talk=300)
+    growth = {c: (path / f"{c}.wav").read_bytes()[-30 * RATE * 2 :] for c in live.CHANNELS}
     checked = []
 
     class WentLive(Exception):
         pass
 
     def identify(channels):
-        checked.append(live.available(path))
-        return asr.LanguageVerdict("et" if checked[-1] > 400 else "other", [], "stub")
+        checked.append((live.available(path), len(channels["mic"]) / RATE))
+        return asr.LanguageVerdict("other" if len(checked) == 1 else "et", [], "stub")
 
     def sleep(seconds):
         if jobs.read_json(path / "state.json")["status"] == "live":
             raise WentLive
         assert live.available(path) < 1200, "never went live"
-        for channel, pcm in minute.items():
+        for channel, pcm in growth.items():
             with open(path / f"{channel}.wav", "ab") as f:
                 f.write(pcm)
 
@@ -91,7 +91,7 @@ def test_a_start_in_another_language_can_still_go_live(tmp_path, monkeypatch):
     monkeypatch.setattr(live.time, "sleep", sleep)
     with pytest.raises(WentLive):
         live.run(path)
-    assert len(checked) == 2, "a check costs several Whisper runs, so it is not repeated on every poll"
+    assert checked == [(300, 300), (450, 300)], "five-minute probes overlap and skip the intervening polls"
 
 
 def finalize(path):
