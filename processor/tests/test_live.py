@@ -70,6 +70,7 @@ def test_speech_too_thin_to_judge_keeps_listening_until_it_ends(tmp_path, decide
 @pytest.fixture
 def note(monkeypatch):
     lines = []
+    closed = False
 
     def detect_language(clip):
         return ("et" if audio.load(clip).min() < -0.05 else "en", 0.99)
@@ -83,17 +84,27 @@ def note(monkeypatch):
         return segments
 
     def import_part(args):
+        nonlocal closed
+        if closed:
+            pytest.fail("a part followed the end of the transcript")
         if lines and args.get("upload_id") != "u":
             pytest.fail("the next part must continue the same note")
+        closed = "meeting_ended_at" in args
+        if closed:
+            if not args["meeting_ended_at"] or "more_parts" in args:
+                pytest.fail("the last part must carry only the end time")
+        elif args.get("more_parts") is not True:
+            pytest.fail("an intermediate part must leave the transcript open")
         lines.extend(args["transcript"].splitlines())
-        return {"upload_id": "u", "url": "n"}
+        return {"url": "n"} if closed else {"upload_id": "u", "url": "n"}
 
     monkeypatch.setattr(jobs, "notify", lambda message: None)
     monkeypatch.setattr(jobs, "ensure_title", lambda job, state: state.update(title="Test"))
     monkeypatch.setattr(asr, "detect_language", detect_language)
     monkeypatch.setattr(asr, "transcribe", transcribe)
     monkeypatch.setattr(granola, "import_part", import_part)
-    return lines
+    yield lines
+    assert not lines or closed
 
 
 @pytest.mark.parametrize(("opening", "second", "timestamp"), [(120, 270, "00:02:10"), (300, 450, "00:05:10")],
@@ -175,8 +186,8 @@ def test_whole_recording_vote_combines_speech_over_five_minutes_apart(tmp_path, 
     assert note == ["Microphone [00:00:10]: Tere", "Microphone [00:08:50]: Tere"]
 
 
-@pytest.mark.parametrize("handoff", ["growing", "final", "stalled", "pending", "read-error"],
-                         ids=["late-poll", "late-close", "batch-recovery", "pending-recovery", "header-read-failure"])
+@pytest.mark.parametrize("handoff", ["growing", "final", "stalled", "pending", "read-error", "asr-error"],
+                         ids=["late-poll", "late-close", "batch-recovery", "pending-recovery", "header-read-failure", "asr-retry"])
 def test_overdue_window_finds_speech_the_whole_recording_misses(tmp_path, monkeypatch, note, few_polls, handoff):
     monkeypatch.setattr(config, "QUEUE", tmp_path)
     path = tmp_path / "20261210-120000.recording"
@@ -215,10 +226,19 @@ def test_overdue_window_finds_speech_the_whole_recording_misses(tmp_path, monkey
 
         monkeypatch.setattr(audio, "read_range", fail_once)
         assert live.run(finalize(path)) == "imported"
-    elif handoff == "pending":
+    elif handoff in ("pending", "asr-error"):
         jobs.write_json(path / "state.json", {"status": "pending"})
         audio.write_samples(mic, path / "mic.wav")
-        assert jobs.process(finalize(path)) == "imported"
+        job = finalize(path)
+        if handoff == "asr-error":
+            def unavailable(*args, **kwargs):
+                raise RuntimeError("transcription unavailable")
+
+            with monkeypatch.context() as patch:
+                patch.setattr(asr, "transcribe", unavailable)
+                assert jobs.process(job) == "failed"
+            assert jobs.read_json(job / "state.json")["language"] == "et"
+        assert jobs.process(job, force=handoff == "asr-error") == "imported"
     elif handoff == "stalled":
         now = 0
 
@@ -390,13 +410,39 @@ def test_a_rename_just_before_closing_does_not_close_the_note_early(tmp_path, mo
     assert not sent
 
 
-@pytest.mark.parametrize("lost_response", [False, True], ids=["confirmed", "lost-response"])
-def test_a_long_quiet_start_is_caught_up_without_waiting(tmp_path, monkeypatch, note, lost_response):
+@pytest.mark.parametrize("status", ["listening", "live"])
+def test_unreadable_audio_releases_the_job_for_expiry(tmp_path, monkeypatch, status):
+    monkeypatch.setattr(config, "QUEUE", tmp_path)
+    job = finalize(recording(tmp_path / "20261210-120000.recording", quiet=1, talk=0))
+    jobs.write_json(job / "state.json", {"status": status})
+    monkeypatch.setattr(jobs, "_now", lambda: jobs.job_started(job) + timedelta(days=8))
+    elapsed = 0
+
+    def unreadable(*args):
+        raise OSError("WAV unavailable")
+
+    def sleep(seconds):
+        nonlocal elapsed
+        assert elapsed <= 1800, "an unreadable WAV kept the job locked past the stall deadline"
+        assert jobs.drain() == {} and job.exists()
+        elapsed += 901
+
+    monkeypatch.setattr(audio, "open", unreadable, raising=False)
+    monkeypatch.setattr(live, "time", SimpleNamespace(monotonic=lambda: elapsed, sleep=sleep))
+    assert live.run(job) == status
+    assert elapsed > 1800
+    assert jobs.drain() == {}
+    assert not job.exists()
+
+
+@pytest.mark.parametrize("failure", [None, ConnectionError, granola.NeedsLogin, granola.NotSent],
+                         ids=["confirmed", "lost-response", "needs-login", "not-sent"])
+def test_a_long_quiet_start_is_caught_up_without_waiting(tmp_path, monkeypatch, note, failure):
     path = tmp_path / "20261210-120000.recording"
     path.mkdir()
-    bursts = np.repeat(np.tile([-0.1, -0.001], 180), RATE // 2)
+    bursts = np.repeat(np.tile([-0.1, -0.001], 240), RATE // 2)
     mic = np.concatenate([np.zeros(700 * RATE), bursts])
-    for second in (710, 810, 861):
+    for second in (710, 810, 861, 920):
         mic[int((second + 0.25) * RATE)] = -0.9
     expected = [f"Microphone [{stamp}]: Tere" for stamp in ("00:11:50", "00:13:30", "00:14:21")]
     started = jobs._now()
@@ -404,17 +450,19 @@ def test_a_long_quiet_start_is_caught_up_without_waiting(tmp_path, monkeypatch, 
     monkeypatch.setattr(jobs, "_now", lambda: started + timedelta(seconds=elapsed))
     import_part = granola.import_part
 
-    def lose_response(args):
+    def fail_upload(args):
+        grow(940)
         monkeypatch.setattr(granola, "import_part", import_part)
-        raise ConnectionError("lost first response")
+        raise failure("first upload failed")
 
     def find_imports(title, started):
         if elapsed < 880 + 600:
             pytest.fail("looked up the first part before ten minutes elapsed")
         return []
 
-    if lost_response:
-        monkeypatch.setattr(granola, "import_part", lose_response)
+    if failure:
+        expected.append("Microphone [00:15:20]: Tere")
+        monkeypatch.setattr(granola, "import_part", fail_upload)
         monkeypatch.setattr(granola, "find_imports", find_imports)
 
     def grow(end):
@@ -432,9 +480,10 @@ def test_a_long_quiet_start_is_caught_up_without_waiting(tmp_path, monkeypatch, 
             grow(end)
             return
         state = jobs.read_json(path / "state.json")
-        assert 880 - state["committed"] < 25
-        if lost_response:
-            assert state["unconfirmed"] and not note
+        assert live.available(path) - state["committed"] < 25
+        if failure:
+            assert not note
+            assert bool(state.get("unconfirmed")) == (failure is ConnectionError)
             assert state["pending"] == expected
             elapsed += 600
         else:
@@ -444,6 +493,63 @@ def test_a_long_quiet_start_is_caught_up_without_waiting(tmp_path, monkeypatch, 
     monkeypatch.setattr(live, "time", SimpleNamespace(monotonic=lambda: elapsed, sleep=sleep))
     assert live.run(path) == "imported"
     assert note == expected
+
+
+@pytest.mark.parametrize("mode", ["growing", "final", "recovered"])
+def test_slow_catch_up_confirms_at_ten_minutes_and_closes_only_the_last_part(tmp_path, monkeypatch, note, mode):
+    monkeypatch.setattr(config, "QUEUE", tmp_path)
+    path = tmp_path / "20261210-120000.recording"
+    path.mkdir()
+    duration = 240 if mode == "growing" else 960
+    mic = np.repeat(np.tile([-0.1, -0.001], duration), RATE // 2)
+    markers = [10, 20, 150, 220]
+    if mode != "growing":
+        markers.extend([640, 940])
+    for second in markers:
+        mic[int((second + 0.25) * RATE)] = -0.9
+    audio.write_samples(mic, path / "mic.wav")
+    jobs.write_json(path / "state.json", {"status": "live", "committed": 0.0, "pending": []})
+    job = path if mode == "growing" else finalize(path)
+    now = jobs._now()
+    transcribe = asr.transcribe
+    import_part = granola.import_part
+    attempts = []
+    lookups = []
+
+    def slow_transcription(*args, **kwargs):
+        nonlocal now
+        now += timedelta(minutes=5)
+        return transcribe(*args, **kwargs)
+
+    def upload(args):
+        attempts.append((now, args))
+        if len(attempts) == 1:
+            raise ConnectionError("lost first response")
+        return import_part(args)
+
+    def find_imports(title, started):
+        lookups.append(now - attempts[0][0])
+        if jobs.read_json(job / "state.json")["committed"] >= duration - 25:
+            pytest.fail("confirmation waited for the backlog to finish")
+        return []
+
+    def sleep(seconds):
+        if mode != "growing" or not path.exists():
+            pytest.fail("caught-up audio should finish without another poll")
+        finalize(path)
+
+    monkeypatch.setattr(jobs, "_now", lambda: now)
+    monkeypatch.setattr(asr, "transcribe", slow_transcription)
+    monkeypatch.setattr(granola, "import_part", upload)
+    monkeypatch.setattr(granola, "find_imports", find_imports)
+    monkeypatch.setattr(live.time, "sleep", sleep)
+    process = jobs.process if mode == "recovered" else live.run
+    assert process(job) == "imported"
+    assert lookups == [timedelta(minutes=10)]
+    assert len(attempts) >= 3
+    assert all(args["more_parts"] for _, args in attempts[:-1])
+    assert attempts[-1][1]["meeting_ended_at"]
+    assert note == [f"Microphone [00:{s // 60:02d}:{s % 60:02d}]: Tere" for s in markers]
 
 
 @pytest.mark.parametrize("process", [live.run, jobs.process], ids=["live-close", "batch-recovery"])

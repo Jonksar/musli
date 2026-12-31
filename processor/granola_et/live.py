@@ -77,13 +77,11 @@ def _run(path: Path) -> str:
             return "gone"
         meta = read_json(job / "meta.json")
         final = bool(meta)
+        now = time.monotonic()
         try:
             length = available(job, final=final)
             if length != last_len:
-                last_growth, last_len = time.monotonic(), length
-            elif time.monotonic() - last_growth > STALL:
-                log.warning("%s: recording stopped growing; leaving it for the after-the-meeting pass", job.name)
-                return state["status"]
+                last_growth, last_len = now, length
             if state["status"] == "listening":
                 for end in asr.probe_ends(length, next_check):
                     if not final and end < min(defer_until, next_check):
@@ -105,9 +103,6 @@ def _run(path: Path) -> str:
                 return state["status"]
             if state["status"] == "live":
                 advance(job, state, final=False)
-                if available(job) - state["committed"] >= WAIT_FOR:
-                    continue
-            # still "listening": wait for more speech
         except FileNotFoundError:
             if path.exists():  # a real missing file (whisper-cli, a model), not the rename below
                 log.exception("%s: live step failed; retrying", path.name)
@@ -122,6 +117,9 @@ def _run(path: Path) -> str:
             pass
         except Exception:
             log.exception("%s: live step failed; retrying", job.name)
+        if now - last_growth > STALL:
+            log.warning("%s: recording stopped growing; leaving it for the after-the-meeting pass", job.name)
+            return state["status"]
         time.sleep(POLL)
 
 
@@ -149,7 +147,7 @@ def _decide_language(job: Path, state: dict, length: float, final: bool) -> str:
 
 
 def advance(job: Path, state: dict, final: bool) -> None:
-    """Commit all ready audio, stopping uploads at the first failed call."""
+    """Keep transcribing ready audio while the first part awaits confirmation."""
     end = available(job, final=final)
     send_error = None
 
@@ -157,26 +155,34 @@ def advance(job: Path, state: dict, final: bool) -> None:
         start = state["committed"]
         return start < end - 0.01 if final else end - start >= WAIT_FOR
 
-    while ready():
-        start = state["committed"]
-        if final:
-            cut = end if end - start <= MAX_CHUNK * 5 else _cut(job, start, end, MAX_CHUNK * 5)
-        else:
-            cut = _cut(job, start, end - 0.5, MAX_CHUNK)
-        lines = transcribe_window(job, state, start, cut)
-        state["pending"].extend(lines)
-        state["committed"] = cut
-        write_json(job / "state.json", state)
-        if send_error is None and ready():
+    while True:
+        if ready():
+            start = state["committed"]
+            if final:
+                cut = end if end - start <= MAX_CHUNK * 5 else _cut(job, start, end, MAX_CHUNK * 5)
+            else:
+                cut = _cut(job, start, end - 0.5, MAX_CHUNK)
+            lines = transcribe_window(job, state, start, cut)
+            state["pending"].extend(lines)
+            state["committed"] = cut
+            write_json(job / "state.json", state)
+        if send_error is None:
+            previous_attempt = state.get("unconfirmed")
             try:
-                jobs.send_lines(job, state, final=False)
-            except jobs.TooSoonToAsk:
-                pass
+                jobs.send_lines(job, state, final=final and not ready())
             except Exception as exc:
                 send_error = exc
-    if send_error is not None:
-        raise send_error
-    jobs.send_lines(job, state, final=final)
+        if not final and job.exists():
+            end = available(job)
+        if not ready():
+            if send_error is not None:
+                raise send_error
+            return
+        if isinstance(send_error, jobs.TooSoonToAsk):
+            send_error = None
+        elif send_error is not None and state.get("unconfirmed") and state["unconfirmed"] is not previous_attempt:
+            log.error("%s: first part not confirmed", job.name, exc_info=send_error)
+            send_error = None
 
 
 def finish(job: Path, state: dict) -> None:
