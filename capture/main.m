@@ -111,8 +111,7 @@ static NSString *DefaultOutputUID(void) {
 @interface InputChunk : NSObject
 @property AVAudioPCMBuffer *buffer;
 @property NSDate *end;
-@property AudioTimeStamp time;
-@property Float64 rate, fallback;
+@property Float64 rate;
 @end
 @implementation InputChunk @end
 
@@ -121,7 +120,7 @@ static NSString *DefaultOutputUID(void) {
 @interface WavWriter : NSObject
 @property NSDate *cutoff;
 - (instancetype)initWithURL:(NSURL *)url origin:(NSDate *)origin error:(NSError **)error;
-- (void)append:(AVAudioPCMBuffer *)buffer inputTime:(const AudioTimeStamp *)inputTime;
+- (void)append:(AVAudioPCMBuffer *)buffer system:(BOOL)system;
 - (void)updateInputRate:(Float64)rate final:(BOOL)final;
 - (void)closeAt:(NSDate *)end;
 @end
@@ -135,9 +134,9 @@ static NSString *DefaultOutputUID(void) {
     AVAudioConverter *_converter;
     AVAudioFormat *_converterSource;
     NSMutableArray<InputChunk *> *_pending;
-    NSUInteger _pendingBytes, _groupStart;
-    Float64 _inputRate, _nominalRate, _fallbackRate, _cadenceRate;
-    BOOL _rateChanged, _closed;
+    NSUInteger _pendingBytes;
+    Float64 _inputRate;
+    BOOL _closed;
 }
 
 - (instancetype)initWithURL:(NSURL *)url origin:(NSDate *)origin error:(NSError **)error {
@@ -173,109 +172,53 @@ static AVAudioPCMBuffer *CopyBuffer(AVAudioPCMBuffer *b, AVAudioFrameCount start
     return out;
 }
 
-static Float64 RoundedRate(double measured, Float64 nominal) {
-    if (fabs(measured - nominal) < nominal * 0.005) return nominal;
-    static const Float64 rates[] = {8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000, 88200, 96000, 176400, 192000};
-    for (size_t i = 0; i < sizeof(rates) / sizeof(*rates); i++)
-        if (fabs(measured - rates[i]) < rates[i] * 0.005) return rates[i];
-    return 0;
-}
-
 - (void)writePending:(NSDate *)cutoff {
     for (InputChunk *chunk in _pending.reverseObjectEnumerator) {
         if (!chunk.end && !cutoff) return;
-        chunk.rate = chunk.rate ?: chunk.fallback ?: _fallbackRate ?: chunk.buffer.format.sampleRate;
+        if (!chunk.rate) chunk.rate = chunk.buffer.format.sampleRate;
         if (chunk.end) continue;
         chunk.end = cutoff;
         cutoff = [cutoff dateByAddingTimeInterval:-(chunk.buffer.frameLength / chunk.rate)];
     }
     for (InputChunk *chunk in _pending) {
-        AVAudioPCMBuffer *buffer = chunk.buffer;
-        if (chunk.rate != buffer.format.sampleRate) {
-            AudioStreamBasicDescription asbd = *buffer.format.streamDescription;
-            asbd.mSampleRate = chunk.rate;
-            AVAudioFormat *format = [[AVAudioFormat alloc] initWithStreamDescription:&asbd];
-            buffer = [[AVAudioPCMBuffer alloc] initWithPCMFormat:format bufferListNoCopy:buffer.audioBufferList deallocator:nil];
-        }
-        [self write:buffer endingAt:chunk.end];
+        [self write:chunk.buffer atRate:chunk.rate endingAt:chunk.end];
     }
     [_pending removeAllObjects];
-    _cadenceRate = _pendingBytes = _groupStart = 0;
+    _pendingBytes = 0;
 }
 
 - (void)updateInputRate:(Float64)rate final:(BOOL)final {
-    NSDate *cutoff = self.cutoff;
+    NSDate *cutoff = final ? self.cutoff : nil;
     dispatch_async(_queue, ^{
-        BOOL matches = fabs(rate - self->_cadenceRate) < rate * 0.005;
-        BOOL unchanged = rate && rate == self->_nominalRate && !matches;
-        if (!final && unchanged && (self->_inputRate || self->_fallbackRate != rate)) {
-            self->_fallbackRate = self->_inputRate ?: rate;
-            return;
-        }
-        self->_fallbackRate = self->_inputRate ?: self->_fallbackRate;
-        self->_rateChanged = !final && rate && (self->_rateChanged || rate != self->_nominalRate);
         if (rate) {
-            for (NSUInteger i = 0; i < self->_pending.count; i++) {
-                InputChunk *chunk = self->_pending[i];
-                if (i < self->_groupStart) chunk.rate = chunk.rate ?: chunk.fallback ?: rate;
-                else if (!chunk.rate || matches) chunk.rate = rate;
-            }
-            if (!unchanged) self->_cadenceRate = 0;
-            self->_nominalRate = rate;
+            self->_inputRate = rate;
+            for (InputChunk *chunk in self->_pending)
+                if (!chunk.rate) chunk.rate = rate;
         }
-        if (final) { [self writePending:cutoff]; self->_nominalRate = self->_fallbackRate = 0; }
-        self->_inputRate = final ? 0 : rate;
+        if (rate || final) [self writePending:cutoff];
+        if (final) self->_inputRate = 0;
     });
 }
 
 // Safe to call from a realtime callback: copies, then writes on a serial queue.
-- (void)append:(AVAudioPCMBuffer *)buffer inputTime:(const AudioTimeStamp *)inputTime {
+- (void)append:(AVAudioPCMBuffer *)buffer system:(BOOL)system {
     NSDate *now = [NSDate date];
     NSDate *cutoff = self.cutoff;
-    if (!inputTime && cutoff) return;
+    if (!system && cutoff) return;
     AVAudioPCMBuffer *copy = CopyBuffer(buffer, 0, buffer.frameLength);
     if (!copy) return;
-    if (!inputTime) {
-        dispatch_async(_queue, ^{ [self write:copy endingAt:now]; });
-        return;
-    }
-    AudioTimeStamp time = *inputTime;
     dispatch_async(_queue, ^{
-        InputChunk *previous = self->_pending.lastObject;
-        BOOL needsRate = self->_inputRate && self->_inputRate != self->_nominalRate;
-        if (previous) {
-            AVAudioFrameCount frames = previous.buffer.frameLength;
-            AudioTimeStamp start = previous.time;
-            UInt32 flags = start.mFlags & time.mFlags;
-            BOOL samples = flags & kAudioTimeStampSampleTimeValid, host = flags & kAudioTimeStampHostTimeValid;
-            BOOL reset = (samples && time.mSampleTime <= start.mSampleTime) || (host && time.mHostTime <= start.mHostTime);
-            BOOL gap = reset || (samples && time.mSampleTime - start.mSampleTime != frames);
-            double seconds = !gap && samples && host && start.mHostTime ? [AVAudioTime secondsForHostTime:time.mHostTime - start.mHostTime] : 0;
-            Float64 measured = seconds ? RoundedRate(frames / seconds, previous.rate ?: previous.buffer.format.sampleRate) : 0;
-            needsRate = reset || (needsRate && !measured);
-            if (measured) {
-                for (NSUInteger i = self->_groupStart; i < self->_pending.count; i++) self->_pending[i].rate = measured;
-                if (!self->_rateChanged) self->_inputRate = measured;
-                self->_cadenceRate = 0;
-            }
-            if (previous.rate && !self->_cadenceRate && (!self->_groupStart || self->_rateChanged)) [self writePending:nil];
-            if (gap || needsRate || measured || frames != copy.frameLength) self->_groupStart = self->_pending.count;
-            if (frames && frames != copy.frameLength && previous.rate == self->_inputRate)
-                self->_cadenceRate = previous.rate * copy.frameLength / frames;
+        Float64 rate = system ? self->_inputRate : copy.format.sampleRate;
+        if (rate && !cutoff) {
+            [self write:copy atRate:rate endingAt:now];
+            return;
         }
-        if (needsRate && !self->_rateChanged) {
-            self->_fallbackRate = self->_inputRate ?: self->_fallbackRate;
-            self->_inputRate = self->_cadenceRate = 0;
-        }
-        self->_rateChanged = NO;
         InputChunk *chunk = [InputChunk new];
-        chunk.rate = self->_inputRate;
-        chunk.fallback = self->_fallbackRate;
+        chunk.rate = rate;
         chunk.buffer = copy;
-        chunk.time = time;
         chunk.end = cutoff ? nil : now;
         [self->_pending addObject:chunk];
-        if (cutoff || (self->_inputRate && !self->_cadenceRate && !self->_groupStart)) return;
+        if (cutoff) return;
         self->_pendingBytes += copy.frameLength * copy.format.streamDescription->mBytesPerFrame * copy.audioBufferList->mNumberBuffers;
         if (self->_pendingBytes >= 4 * 1024 * 1024) [self writePending:nil];
         else if (self->_pending.count == 1) {
@@ -295,8 +238,14 @@ static Float64 RoundedRate(double measured, Float64 nominal) {
     });
 }
 
-- (void)write:(AVAudioPCMBuffer *)buffer endingAt:(NSDate *)time {
+- (void)write:(AVAudioPCMBuffer *)buffer atRate:(Float64)rate endingAt:(NSDate *)time {
     if (_closed) return;
+    if (rate != buffer.format.sampleRate) {
+        AudioStreamBasicDescription asbd = *buffer.format.streamDescription;
+        asbd.mSampleRate = rate;
+        AVAudioFormat *format = [[AVAudioFormat alloc] initWithStreamDescription:&asbd];
+        buffer = [[AVAudioPCMBuffer alloc] initWithPCMFormat:format bufferListNoCopy:buffer.audioBufferList deallocator:nil];
+    }
     AVAudioPCMBuffer *mono = [self convert:buffer];
     if (!mono || mono.frameLength == 0) return;
     [self padUntilSeconds:[time timeIntervalSinceDate:_origin] - mono.frameLength / kRate];
@@ -375,7 +324,7 @@ static NSError *CAError(NSString *what, OSStatus status) {
     }
     WavWriter *writer = _writer;
     [input installTapOnBus:0 bufferSize:4096 format:format block:^(AVAudioPCMBuffer *buffer, AVAudioTime *when) {
-        [writer append:buffer inputTime:NULL];
+        [writer append:buffer system:NO];
     }];
     [engine prepare];
     if (![engine startAndReturnError:error]) return NO;
@@ -522,7 +471,7 @@ static NSError *CAError(NSString *what, OSStatus status) {
     return AudioDeviceCreateIOProcIDWithBlock(&_proc, _aggregate, ioQueue, ^(const AudioTimeStamp *now, const AudioBufferList *input, const AudioTimeStamp *inTime, AudioBufferList *output, const AudioTimeStamp *outTime) {
         if (dispatch_source_testcancel(watch)) return;
         AVAudioPCMBuffer *buf = [[AVAudioPCMBuffer alloc] initWithPCMFormat:format bufferListNoCopy:input deallocator:nil];
-        if (buf) [writer append:buf inputTime:inTime ?: &(AudioTimeStamp){0}];
+        if (buf) [writer append:buf system:YES];
     });
 }
 
