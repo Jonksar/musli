@@ -112,6 +112,8 @@ def test_queue_first_worker_can_finish_both_jobs_during_an_update(batch_queue, m
     queue, env = batch_queue
     monkeypatch.setattr(config, "QUEUE", queue)
     busy, ready = queue / "busy", queue / "ready"
+    growing = queue / "recovered.recording"
+    growing.mkdir()
     args = [command, str(ready)] if command == "process" else [command]
     with ExitStack() as cleanup:
         with jobs.queue_lock():
@@ -123,9 +125,13 @@ def test_queue_first_worker_can_finish_both_jobs_during_an_update(batch_queue, m
                 cleanup.callback(worker.kill)
                 assert select([worker.stderr], [], [], 5)[0]
                 assert worker.stderr.readline().strip() == "waiting for queue"
+                growing.rename(queue / "recovered")
                 shutil.rmtree(busy)
             with jobs.job_lock(ready, blocking=False):
                 shutil.rmtree(ready)
         stdout, stderr = worker.communicate(timeout=5)
         assert worker.returncode == 0, stderr
-        assert stdout.strip().endswith("done-live" if command == "process" else "{}")
+        if command == "process":
+            assert stdout.strip() == "done-live"
+        else:
+            assert json.loads(stdout[stdout.index("{"):]) == {"recovered": "processed"}

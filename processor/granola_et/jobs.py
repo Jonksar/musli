@@ -400,8 +400,8 @@ def expire(job: Path) -> bool:
 
 def drain() -> dict[str, str]:
     results = {}
-    for job in jobs():
-        with queue_lock():
+    with queue_lock():
+        for job in jobs():
             has_lock = (job / ".job.lock").exists()
             if not has_lock:
                 try:

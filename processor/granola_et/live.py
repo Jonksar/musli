@@ -77,11 +77,17 @@ def _run(path: Path) -> str:
             return "gone"
         meta = read_json(job / "meta.json")
         final = bool(meta)
-        now = time.monotonic()
         try:
-            length = available(job, final=final)
+            try:
+                length = available(job, final=final)
+            except OSError:
+                if time.monotonic() - last_growth > STALL:
+                    break
+                raise
             if length != last_len:
-                last_growth, last_len = now, length
+                last_growth, last_len = time.monotonic(), length
+            elif time.monotonic() - last_growth > STALL:
+                break
             if state["status"] == "listening":
                 for end in asr.probe_ends(length, next_check):
                     if not final and end < min(defer_until, next_check):
@@ -114,10 +120,9 @@ def _run(path: Path) -> str:
             pass
         except Exception:
             log.exception("%s: live step failed; retrying", job.name)
-        if now - last_growth > STALL:
-            log.warning("%s: recording stopped growing; leaving it for the after-the-meeting pass", job.name)
-            return state["status"]
         time.sleep(POLL)
+    log.warning("%s: recording stopped growing; leaving it for batch processing", job.name)
+    return state["status"]
 
 
 def _notify_login(job: Path, state: dict) -> None:
@@ -154,6 +159,7 @@ def advance(job: Path, state: dict, *, final: bool, poll: bool) -> None:
     """Keep transcribing ready audio while the first part awaits confirmation."""
     end = available(job, final=final)
     send_error = None
+    awaiting_confirmation = False
 
     def ready() -> bool:
         start = state["committed"]
@@ -170,16 +176,21 @@ def advance(job: Path, state: dict, *, final: bool, poll: bool) -> None:
             state["pending"].extend(lines)
             state["committed"] = cut
             write_json(job / "state.json", state)
-        if send_error is None or (poll and time.monotonic() >= next_poll):
+        if send_error is None or awaiting_confirmation or (poll and time.monotonic() >= next_poll):
             previous_attempt = state.get("unconfirmed")
             try:
                 jobs.send_lines(job, state, final=final and not ready())
+            except jobs.TooSoonToAsk as exc:
+                send_error = send_error or exc
+                awaiting_confirmation = True
             except Exception as exc:
                 send_error = exc
+                awaiting_confirmation = bool(state.get("unconfirmed") and state["unconfirmed"] is not previous_attempt)
                 if poll:
                     next_poll = time.monotonic() + POLL
             else:
                 send_error = None
+                awaiting_confirmation = False
         if not final and job.exists():
             end = available(job)
         if not ready():
@@ -188,9 +199,7 @@ def advance(job: Path, state: dict, *, final: bool, poll: bool) -> None:
             return
         if poll and isinstance(send_error, granola.NeedsLogin):
             _notify_login(job, state)
-        elif isinstance(send_error, jobs.TooSoonToAsk):
-            send_error = None
-        elif send_error is not None and state.get("unconfirmed") and state["unconfirmed"] is not previous_attempt:
+        elif poll and awaiting_confirmation and not isinstance(send_error, jobs.TooSoonToAsk):
             log.error("%s: first part not confirmed", job.name, exc_info=send_error)
             send_error = None
 

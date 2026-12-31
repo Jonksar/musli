@@ -21,13 +21,13 @@ def rate_harness(tmp_path_factory):
     return executable
 
 
-@pytest.mark.parametrize("fault", ["initial", "change", "registration"])
+@pytest.mark.parametrize("fault", ["initial", "down", "up", "registration", "stop"])
 def test_rate_recovers_without_another_notification(rate_harness, tmp_path, fault):
     wav = tmp_path / "tone.wav"
     subprocess.run([rate_harness, fault, wav], check=True, timeout=15)
     samples = audio.load(wav)
-    seconds = 2 if fault == "change" else 1
-    assert len(samples) / 16000 == pytest.approx(seconds, abs=0.01)
+    seconds = 2 if fault in ("initial", "stop") else 3
+    assert len(samples) / 16000 == pytest.approx(seconds, abs=0.008)
     for second in range(seconds):
         onsets = []
         for half in (0, 8000):
@@ -36,4 +36,4 @@ def test_rate_recovers_without_another_notification(rate_harness, tmp_path, faul
             onsets.append((start + np.flatnonzero(np.abs(pulse) > 0.15)[0]) / 16000)
             spectrum = np.abs(np.fft.rfft(pulse[2400:4000]))
             assert np.fft.rfftfreq(1600, 1 / 16000)[spectrum.argmax()] == pytest.approx(6500, abs=10)
-        assert onsets[1] - onsets[0] == pytest.approx(0.5, abs=0.005)
+        assert onsets == pytest.approx([second + 0.1, second + 0.6], abs=0.005)

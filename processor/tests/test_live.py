@@ -395,6 +395,27 @@ def test_a_rename_just_before_closing_does_not_close_the_note_early(tmp_path, mo
     assert not sent
 
 
+@pytest.mark.parametrize("final", [False, True])
+def test_stalled_audio_releases_the_lock_before_retrying_slow_asr(tmp_path, monkeypatch, final):
+    path = recording(tmp_path / "20261210-120000.recording", quiet=0, talk=40)
+    job = finalize(path) if final else path
+    jobs.write_json(job / "state.json", {"status": "live"})
+    elapsed = 0
+
+    def fail(*args, **kwargs):
+        nonlocal elapsed
+        if elapsed:
+            pytest.fail("retried transcription after 31 minutes without growth")
+        elapsed += 1860
+        raise RuntimeError("transcription failed")
+
+    monkeypatch.setattr(asr, "transcribe", fail)
+    monkeypatch.setattr(live, "time", SimpleNamespace(monotonic=lambda: elapsed, sleep=lambda seconds: None))
+    assert live.run(job) == "live"
+    with jobs.job_lock(job, blocking=False):
+        assert elapsed == 1860
+
+
 @pytest.mark.parametrize("status", ["listening", "live"])
 def test_unreadable_audio_releases_the_job_for_expiry(tmp_path, monkeypatch, status):
     monkeypatch.setattr(config, "QUEUE", tmp_path)
@@ -598,7 +619,7 @@ def test_slow_catch_up_confirms_at_ten_minutes_and_closes_only_the_last_part(tmp
 
 
 @pytest.mark.parametrize("drain", [False, True], ids=["process", "drain"])
-@pytest.mark.parametrize("failure", ["first", "later", "login", "lookup"])
+@pytest.mark.parametrize("failure", ["first", "later", "login", "lookup", "lost-response"])
 def test_batch_catch_up_commits_remaining_audio_before_backoff(tmp_path, monkeypatch, note, drain, failure):
     monkeypatch.setattr(config, "QUEUE", tmp_path)
     path = tmp_path / "20261210-120000.recording"
@@ -613,6 +634,8 @@ def test_batch_catch_up_commits_remaining_audio_before_backoff(tmp_path, monkeyp
     state = {"status": "live", "committed": 0.0, "pending": [], "title": "Test"}
     if failure == "lookup":
         state["unconfirmed"] = {"sent_at": started.isoformat(), "meeting_started_at": started.isoformat(), "whole": False}
+    if failure == "lost-response":
+        state["attempts"] = 1
     jobs.write_json(job / "state.json", state)
     transcribe = asr.transcribe
     import_part = granola.import_part
@@ -627,6 +650,8 @@ def test_batch_catch_up_commits_remaining_audio_before_backoff(tmp_path, monkeyp
         failed.append(elapsed)
         if failure == "login":
             raise granola.NeedsLogin("sign in")
+        if failure == "lost-response":
+            raise ConnectionError("lost first response")
         raise granola.NotSent("offline")
 
     def upload(args):
@@ -650,7 +675,10 @@ def test_batch_catch_up_commits_remaining_audio_before_backoff(tmp_path, monkeyp
     assert saved["committed"] == 650
     expected = [f"Microphone [{stamp}]: Tere" for stamp in ("00:00:10", "00:00:20", "00:05:10", "00:10:40")]
     assert note + saved["pending"] == expected
-    elapsed += (1800 if failure == "login" else 600) - 1
+    if failure == "lost-response":
+        assert saved["attempts"] == 2 and saved["unconfirmed"]
+        assert saved["last_error"] == "ConnectionError: lost first response"
+    elapsed += {"login": 1800, "lost-response": 1200}.get(failure, 600) - 1
     assert jobs.process(job) == "waiting"
     elapsed += 1
     assert jobs.process(job) == "imported"
