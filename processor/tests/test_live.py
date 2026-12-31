@@ -65,33 +65,71 @@ def test_speech_too_thin_to_judge_keeps_listening_until_it_ends(tmp_path, decide
     assert decide(job, final=True) == "pending"
 
 
-def test_a_start_in_another_language_can_still_go_live(tmp_path, monkeypatch):
-    path = recording(tmp_path / "20261210-120000.recording", quiet=0, talk=300)
-    growth = {c: (path / f"{c}.wav").read_bytes()[-30 * RATE * 2 :] for c in live.CHANNELS}
-    checked = []
+@pytest.fixture
+def note(monkeypatch):
+    lines = []
 
-    class WentLive(Exception):
-        pass
+    def detect_language(clip):
+        return ("et" if audio.load(clip).min() < -0.05 else "en", 0.99)
 
-    def identify(channels):
-        checked.append((live.available(path), len(channels["mic"]) / RATE))
-        return asr.LanguageVerdict("other" if len(checked) == 1 else "et", [], "stub")
+    def transcribe(clip, speaker, threads):
+        samples = audio.load(clip)
+        segments = []
+        for i in np.flatnonzero(np.abs(samples) > 0.5):
+            text = "Hello" if samples[i] > 0 else "Tere"
+            segments.append(Segment(i / RATE, i / RATE + 1, text, speaker))
+        return segments
 
-    def sleep(seconds):
-        if jobs.read_json(path / "state.json")["status"] == "live":
-            raise WentLive
-        assert live.available(path) < 1200, "never went live"
-        for channel, pcm in growth.items():
-            with open(path / f"{channel}.wav", "ab") as f:
-                f.write(pcm)
+    def import_part(args):
+        if lines and args.get("upload_id") != "u":
+            pytest.fail("the next part must continue the same note")
+        lines.extend(args["transcript"].splitlines())
+        return {"upload_id": "u", "url": "n"}
 
     monkeypatch.setattr(jobs, "notify", lambda message: None)
+    monkeypatch.setattr(jobs, "ensure_title", lambda job, state: state.update(title="Test"))
+    monkeypatch.setattr(asr, "detect_language", detect_language)
+    monkeypatch.setattr(asr, "transcribe", transcribe)
+    monkeypatch.setattr(granola, "import_part", import_part)
+    return lines
+
+
+def test_live_note_keeps_both_languages_at_their_original_times(tmp_path, monkeypatch, note):
+    path = tmp_path / "20261210-120000.recording"
+    path.mkdir()
+    bursts = np.repeat(np.tile([0.1, 0.001], 150), RATE // 2)
+    mic = np.concatenate([bursts, np.zeros(150 * RATE)])
+    mic[int(10.25 * RATE)] = 0.9
+    audio.write_samples(mic, path / "mic.wav")
+    audio.write_samples(np.zeros_like(mic), path / "system.wav")
+    system = (-bursts * 32767).astype(np.int16)
+    system[int(10.25 * RATE)] = -30000
+    growth = iter(np.split(system, 5))
+    checked = []
+    identify_language = asr.identify
+
+    def identify(channels):
+        verdict = identify_language(channels)
+        lengths = {len(samples) / RATE for samples in channels.values()}
+        checked.append((live.available(path), lengths, verdict.language))
+        return verdict
+
+    def sleep(seconds):
+        chunk = next(growth, None)
+        if chunk is None:
+            assert note == ["Microphone [00:00:10]: Hello"]
+            finalize(path)
+            return
+        with (path / "system.wav").open("ab") as f:
+            f.write(chunk.tobytes())
+        with (path / "mic.wav").open("ab") as f:
+            f.write(bytes(chunk.nbytes))
+
     monkeypatch.setattr(asr, "identify", identify)
-    monkeypatch.setattr(asr, "transcribe", lambda clip, speaker, threads: [])
     monkeypatch.setattr(live.time, "sleep", sleep)
-    with pytest.raises(WentLive):
-        live.run(path)
-    assert checked == [(300, 300), (450, 300)], "five-minute probes overlap and skip the intervening polls"
+    assert live.run(path) == "imported"
+    assert checked == [(300, {300}, "other"), (450, {300}, "et")]
+    assert note == ["Microphone [00:00:10]: Hello", "System audio [00:05:10]: Tere"]
 
 
 def finalize(path):
@@ -187,25 +225,20 @@ def test_a_rename_just_before_closing_does_not_close_the_note_early(tmp_path, mo
     assert not sent
 
 
-def test_a_long_quiet_start_is_caught_up_without_waiting(tmp_path, monkeypatch):
-    path = recording(tmp_path / "20261210-120000.recording", quiet=700, talk=200)
-    sent = []
-
-    class Polled(Exception):
-        pass
+def test_a_long_quiet_start_is_caught_up_without_waiting(tmp_path, monkeypatch, note):
+    path = tmp_path / "20261210-120000.recording"
+    path.mkdir()
+    bursts = np.repeat(np.tile([-0.1, -0.001], 200), RATE // 2)
+    mic = np.concatenate([np.zeros(700 * RATE), bursts])
+    mic[int(710.25 * RATE)] = -0.9
+    mic[int(810.25 * RATE)] = -0.9
+    audio.write_samples(mic, path / "mic.wav")
+    audio.write_samples(np.zeros_like(mic), path / "system.wav")
 
     def sleep(seconds):
-        raise Polled
+        assert note == ["Microphone [00:11:50]: Tere"]
+        finalize(path)
 
-    def transcribe(clip, speaker, threads):
-        return [Segment(1.0, 2.0, "Tere hommikust", speaker), Segment(9.0, 10.0, "Alustame koosolekut", speaker)]
-
-    monkeypatch.setattr(jobs, "notify", lambda message: None)
-    monkeypatch.setattr(jobs, "ensure_title", lambda job, state: state.update(title="Test"))
-    monkeypatch.setattr(asr, "detect_language", lambda clip: ("et", 0.99))
-    monkeypatch.setattr(asr, "transcribe", transcribe)
-    monkeypatch.setattr(granola, "import_part", lambda args: sent.append(args) or {"upload_id": "u", "url": "n"})
     monkeypatch.setattr(live.time, "sleep", sleep)
-    with pytest.raises(Polled):
-        live.run(path)
-    assert sent and "Tere hommikust" in sent[0]["transcript"]
+    assert live.run(path) == "imported"
+    assert note == ["Microphone [00:11:50]: Tere", "Microphone [00:13:30]: Tere"]
