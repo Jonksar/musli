@@ -95,11 +95,14 @@ def note(monkeypatch):
     return lines
 
 
-def test_live_note_keeps_both_languages_at_their_original_times(tmp_path, monkeypatch, note):
+@pytest.mark.parametrize(("opening", "second", "timestamp"), [(120, 270, "00:02:10"), (300, 450, "00:05:10")],
+                         ids=["early-verdict", "full-window"])
+def test_live_note_keeps_both_languages_at_their_original_times(tmp_path, monkeypatch, note, opening, second, timestamp):
     path = tmp_path / "20261210-120000.recording"
     path.mkdir()
     bursts = np.repeat(np.tile([0.1, 0.001], 150), RATE // 2)
-    mic = np.concatenate([bursts, np.zeros(150 * RATE)])
+    mic = np.zeros(opening * RATE)
+    mic[:120 * RATE] = bursts[:120 * RATE]
     mic[int(10.25 * RATE)] = 0.9
     audio.write_samples(mic, path / "mic.wav")
     audio.write_samples(np.zeros_like(mic), path / "system.wav")
@@ -129,8 +132,8 @@ def test_live_note_keeps_both_languages_at_their_original_times(tmp_path, monkey
     monkeypatch.setattr(asr, "identify", identify)
     monkeypatch.setattr(live.time, "sleep", sleep)
     assert live.run(path) == "imported"
-    assert checked == [(300, {300}, "other"), (450, {300}, "et")]
-    assert note == ["Microphone [00:00:10]: Hello", "System audio [00:05:10]: Tere"]
+    assert checked == [(opening, {opening}, "other"), (second, {min(second, 300)}, "et")]
+    assert note == ["Microphone [00:00:10]: Hello", f"System audio [{timestamp}]: Tere"]
 
 
 def finalize(path):
@@ -139,7 +142,8 @@ def finalize(path):
     return path.rename(path.with_name(jobs.job_id(path)))
 
 
-@pytest.mark.parametrize("handoff", ["growing", "final", "stalled"], ids=["late-poll", "late-close", "batch-recovery"])
+@pytest.mark.parametrize("handoff", ["growing", "final", "stalled", "pending"],
+                         ids=["late-poll", "late-close", "batch-recovery", "pending-recovery"])
 def test_overdue_window_finds_speech_the_whole_recording_misses(tmp_path, monkeypatch, note, handoff):
     monkeypatch.setattr(config, "QUEUE", tmp_path)
     path = tmp_path / "20261210-120000.recording"
@@ -161,7 +165,11 @@ def test_overdue_window_finds_speech_the_whole_recording_misses(tmp_path, monkey
             assert note == ["Microphone [00:00:10]: Hello"]
         finalize(path)
 
-    if handoff == "stalled":
+    if handoff == "pending":
+        jobs.write_json(path / "state.json", {"status": "pending"})
+        audio.write_samples(mic, path / "mic.wav")
+        assert jobs.process(finalize(path)) == "imported"
+    elif handoff == "stalled":
         now = 0
 
         def stall(seconds):
@@ -176,6 +184,49 @@ def test_overdue_window_finds_speech_the_whole_recording_misses(tmp_path, monkey
         monkeypatch.setattr(live.time, "sleep", sleep)
         assert live.run(path) == "imported"
     assert note == ["Microphone [00:00:10]: Hello", "Microphone [00:05:10]: Tere"]
+
+
+def test_early_quiet_poll_preserves_the_first_full_language_window(tmp_path, monkeypatch, note):
+    path = tmp_path / "20261210-120000.recording"
+    path.mkdir()
+    mic = np.zeros(750 * RATE, dtype=np.float32)
+    mic[:106 * RATE] = np.repeat(np.tile([-0.1, -0.001], 106), RATE // 2)
+    mic[290 * RATE:300 * RATE] = np.repeat(np.tile([-0.1] * 4 + [-0.001], 10), RATE // 5)
+    mic[300 * RATE:] = np.repeat(np.tile([0.1, 0.1, 0.1, 0.001], 450), RATE // 4)
+    mic[int(10.25 * RATE)] = -0.9
+    mic[int(310.25 * RATE)] = 0.9
+    assert asr.identify({"mic": mic[:290 * RATE]}).language is None
+    assert asr.identify({"mic": mic}).language == "other"
+    audio.write_samples(mic[:290 * RATE], path / "mic.wav")
+
+    def sleep(seconds):
+        if live.available(path) == 290:
+            audio.write_samples(mic, path / "mic.wav")
+        else:
+            assert note == ["Microphone [00:00:10]: Tere"]
+            finalize(path)
+
+    monkeypatch.setattr(live.time, "sleep", sleep)
+    assert live.run(path) == "imported"
+    assert note == ["Microphone [00:00:10]: Tere", "Microphone [00:05:10]: Hello"]
+
+
+@pytest.mark.parametrize("silent", ["mic", "system"], ids=["silent-mic", "silent-system"])
+@pytest.mark.parametrize("process", [live.run, jobs.process], ids=["live", "batch"])
+def test_silent_partial_channel_does_not_outvote_two_of_four_clips(tmp_path, monkeypatch, note, few_polls, silent, process):
+    monkeypatch.setattr(config, "QUEUE", tmp_path)
+    path = tmp_path / "20261210-120000.recording"
+    path.mkdir()
+    speech = np.zeros(450 * RATE, dtype=np.float32)
+    speech[:120 * RATE] = np.repeat(np.tile([0.1, 0.1, 0.1, 0.001], 120), RATE // 4)
+    speech[330 * RATE:] = np.repeat(np.tile([0.1, 0.001], 120), RATE // 2)
+    speech[330 * RATE:390 * RATE] *= -1
+    speech[int(340.25 * RATE)] = -0.9
+    active, speaker = ("system", "System audio") if silent == "mic" else ("mic", "Microphone")
+    audio.write_samples(speech, path / f"{active}.wav")
+    audio.write_samples(np.zeros(165 * RATE), path / f"{silent}.wav")
+    assert process(finalize(path)) == "imported"
+    assert note == [f"{speaker} [00:05:40]: Tere"]
 
 
 @pytest.mark.parametrize("longer", ["mic", "system"], ids=["mic-tail", "system-tail"])

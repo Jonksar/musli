@@ -7,7 +7,7 @@ import time
 import wave
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
-from threading import Event
+from threading import Barrier
 from types import SimpleNamespace
 
 import numpy as np
@@ -194,33 +194,51 @@ def test_drain_checks_expiry_after_waiting_for_the_queue(queue, monkeypatch, clo
     assert not job.exists()
 
 
-def test_competing_drains_preserve_the_expiry_age_when_creating_a_job_lock(queue, monkeypatch):
+def test_competing_drains_preserve_the_expiry_age_before_lock_creation(queue, monkeypatch):
     job = queue / "notes"
     job.mkdir()
     old = time.time() - 8 * 86400
     os.utime(job, (old, old))
     monkeypatch.setattr(jobs, "_process", lambda *a, **k: pytest.fail("expired job reached _process"))
 
-    created, competing = Event(), Event()
+    competing = Barrier(2, timeout=5)
     flock = fcntl.flock
 
     def coordinate(fh, operation):
-        if created.is_set():
-            if fh.name == str(queue / ".lock"):
-                competing.set()
-        elif fh.name == str(job / ".job.lock"):
-            created.set()
-            assert competing.wait(5)
+        if fh.name == str(queue / ".lock"):
+            competing.wait()
         return flock(fh, operation)
 
     monkeypatch.setattr(fcntl, "flock", coordinate)
     with ThreadPoolExecutor(max_workers=2) as workers:
         first = workers.submit(jobs.drain)
-        assert created.wait(5)
         second = workers.submit(jobs.drain)
         assert first.result(timeout=5) == {}
         assert second.result(timeout=5) == {}
     assert not job.exists()
+
+
+def test_interrupted_drain_cannot_refresh_an_expired_folder(queue, monkeypatch):
+    expired = queue / "notes"
+    expired.mkdir()
+    old = time.time() - 8 * 86400
+    os.utime(expired, (old, old))
+    ready = queue / "ready"
+    ready.mkdir()
+    jobs.write_json(ready / "state.json", {"next_attempt": (jobs._now() + timedelta(hours=1)).isoformat()})
+    flock = fcntl.flock
+
+    def interrupt(fh, operation):
+        if fh.name.endswith("/.job.lock"):
+            raise InterruptedError
+        return flock(fh, operation)
+
+    with monkeypatch.context() as m:
+        m.setattr(fcntl, "flock", interrupt)
+        with pytest.raises(InterruptedError):
+            jobs.drain()
+    assert jobs.drain() == {"ready": "waiting"}
+    assert not expired.exists()
 
 
 def test_process_handles_a_job_removed_before_opening_its_lock(queue, monkeypatch):

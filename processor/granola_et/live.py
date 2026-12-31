@@ -1,8 +1,8 @@
 """Live mode: transcribe a recording while it is still being made and stream it into Granola.
 
 The capture app starts `granola-et live <queue>/<id>.recording` when Granola starts recording.
-Once about a minute of speech is in, the language is checked. After an "other" verdict, the next
-probe runs after 150 seconds of new audio, overlapping the five-minute windows. If Estonian,
+Once about a minute of speech is in, the language is checked. Full five-minute windows end at
+300 seconds and every 150 seconds thereafter. If Estonian,
 the growing WAVs are transcribed in 15-60 s pieces cut at pauses, and each piece is sent as a part
 of one Granola note.
 When the capture app finalizes the session (writes meta.json and renames the folder), the rest is
@@ -70,7 +70,7 @@ def _run(path: Path) -> str:
     log.info("%s: live mode started", path.name)
     last_growth, last_len = time.monotonic(), -1.0
     next_check = asr.LANGUAGE_PROBE
-    decided = "listening"
+    defer_until = 0.0
     while True:
         job = resolve(path)
         if job is None:
@@ -86,14 +86,16 @@ def _run(path: Path) -> str:
                 return state["status"]
             if state["status"] == "listening":
                 for end in asr.probe_ends(length, next_check):
-                    if not final and decided == "other" and end < next_check:
+                    if not final and end < min(defer_until, next_check):
                         break
                     decided = _decide_language(job, state, end, final and end == length)
                     if decided == "pending":
                         return decided
                     if decided == "live":
                         break
-                    next_check = end + asr.PROBE_STEP
+                    defer_until = end + asr.PROBE_STEP if decided == "other" else 0.0
+                    if end == next_check:
+                        next_check += asr.PROBE_STEP
             if state["status"] == "live" and final:
                 if meta.get("ended_at"):
                     state["ended_at"] = jobs.local_iso(meta["ended_at"])

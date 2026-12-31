@@ -104,7 +104,7 @@ def transcribe_job(job: Path, state: dict) -> None:
         path = job / f"{name}.wav"
         if audio.ensure_readable(path):
             channels[name] = audio.load(path)
-    verdict = asr.identify_recording(channels) if state["status"] == "listening" else asr.identify(channels)
+    verdict = asr.identify_recording(channels)
     log.info("%s: language %s (%s)", job.name, verdict.language, verdict.reason)
     state["language"] = verdict.language
     state["language_reason"] = verdict.reason
@@ -374,7 +374,7 @@ def jobs() -> list[Path]:
     return sorted(p for p in config.QUEUE.iterdir() if p.is_dir() and not p.name.endswith(".recording"))
 
 
-def _recorded_at(job: Path, *, fallback_mtime: float | None = None) -> datetime:
+def _recorded_at(job: Path) -> datetime:
     """When the recording started. One recovered after a crash has no started_at, only its folder name."""
     try:
         return datetime.fromisoformat(read_json(job / "meta.json")["started_at"])
@@ -383,12 +383,11 @@ def _recorded_at(job: Path, *, fallback_mtime: float | None = None) -> datetime:
     try:
         return job_started(job)
     except ValueError:  # last resort: every attempt rewrites state.json, which makes the folder look new
-        mtime = job.stat().st_mtime if fallback_mtime is None else fallback_mtime
-        return datetime.fromtimestamp(mtime, timezone.utc)
+        return datetime.fromtimestamp(job.stat().st_mtime, timezone.utc)
 
 
-def expire(job: Path, *, fallback_mtime: float | None = None) -> bool:
-    age = _now() - _recorded_at(job, fallback_mtime=fallback_mtime)
+def expire(job: Path) -> bool:
+    age = _now() - _recorded_at(job)
     if age > timedelta(days=config.JOB_TTL_DAYS):
         shutil.rmtree(job, ignore_errors=True)
         log.warning("%s: expired after %d days without import, removed", job.name, age.days)
@@ -400,11 +399,14 @@ def drain() -> dict[str, str]:
     results = {}
     for job in jobs():
         with queue_lock():
-            try:
-                mtime = job.stat().st_mtime  # Creating .job.lock can change the fallback age.
-            except FileNotFoundError:
-                continue
+            has_lock = (job / ".job.lock").exists()
+            if not has_lock:
+                try:
+                    if expire(job):
+                        continue
+                except FileNotFoundError:
+                    continue
             with _batch_job_lock(job, blocking=False) as ready:
-                if ready and not expire(job, fallback_mtime=mtime):
+                if ready and (not has_lock or not expire(job)):
                     results[job.name] = _process(job, force=False)
     return results

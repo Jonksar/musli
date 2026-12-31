@@ -70,7 +70,7 @@ def probe_windows(samples: np.ndarray, count: int = 6, seconds: int = 30) -> lis
     per_window = seconds * RATE // FRAME
     n = len(db) // per_window
     if n == 0:
-        return [0] if len(db) else []
+        return [0] if voiced(db).any() else []
     share = voiced(db)[: n * per_window].reshape(n, per_window).mean(axis=1)
     ranked = [i for i in np.argsort(-share) if share[i] > 0.2][:count]
     return sorted(int(i) * seconds for i in ranked)
