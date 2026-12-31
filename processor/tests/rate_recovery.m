@@ -124,16 +124,18 @@ static int pauseTest(NSURL *url, NSString *scenario) {
     mic = [session valueForKey:@"mic"];
     for (int pass = 0; pass < 2; pass++) {
         BOOL timedTail = pass && ![scenario isEqual:@"pause"];
+        BOOL delayed = pass && [scenario hasSuffix:@"delayed"];
+        BOOL recover = [scenario hasPrefix:@"pause-recover"];
         nominal = 24000;
-        failRead = !pass || [scenario isEqual:@"pause-recover"];
+        failRead = !pass || recover;
         [session resume];
-        if (pass && ![scenario isEqual:@"pause-recover"]) nominal = 48000;
+        if (pass && !recover) nominal = 48000;
         if (!timedTail) emit(nil, 24000, 480, 1, pass ? 4500 : 6500, NoTimestamp, 0);
         finalInput = ^{
             AudioTimeStamp time = {.mFlags = timedTail ? kAudioTimeStampHostTimeValid : 0};
             if (timedTail) {
                 time.mHostTime = mic.cutoffHostTime - [AVAudioTime hostTimeForSeconds:0.06];
-                emit(inputBlock, 24000, 480, 1, 3500, time, 0);
+                if (!delayed) emit(inputBlock, 24000, 480, 1, 3500, time, 0);
                 time.mHostTime += [AVAudioTime hostTimeForSeconds:0.02];
             }
             emit(inputBlock, 24000, 480, 1, 6500, time, 0);
@@ -147,6 +149,8 @@ static int pauseTest(NSURL *url, NSString *scenario) {
             assert(!dispatch_semaphore_wait(micStopped, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC)));
             if (pass) [NSThread sleepForTimeInterval:1.1];
         });
+        if (delayed) sendTone(24000, 1, 3500, (AudioTimeStamp){.mFlags = kAudioTimeStampHostTimeValid,
+            .mHostTime = mach_absolute_time() - [AVAudioTime hostTimeForSeconds:0.06]}, 0);
         fprintf(stderr, "%.6f %.6f\n", -session.started.timeIntervalSinceNow, NSDate.date.timeIntervalSince1970);
         if (!pass) {
             [session pause];

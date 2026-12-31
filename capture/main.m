@@ -189,11 +189,6 @@ static AVAudioPCMBuffer *CopyBuffer(AVAudioPCMBuffer *b, AVAudioFrameCount start
         end = [end dateByAddingTimeInterval:-(chunk.buffer.frameLength / chunk.rate)];
     }
     for (InputChunk *chunk in _pending) {
-        if (chunk.beforeCutoff) {
-            int64_t room = llround(([chunk.end timeIntervalSinceDate:_origin] - _written / kRate) * chunk.rate);
-            if (room <= 0) continue;
-            if (room < chunk.buffer.frameLength) chunk.buffer = CopyBuffer(chunk.buffer, chunk.buffer.frameLength - room, room);
-        }
         if (!chunk.buffer.frameLength) continue;
         [self write:chunk.buffer atRate:chunk.rate endingAt:chunk.end];
     }
