@@ -6,6 +6,7 @@ import json
 import re
 import subprocess
 import tempfile
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -13,6 +14,16 @@ import numpy as np
 
 from . import audio, config
 from .transcript import Segment
+
+LANGUAGE_PROBE = 300.0
+PROBE_STEP = LANGUAGE_PROBE / 2
+
+
+def probe_ends(length: float, first: float = LANGUAGE_PROBE) -> Iterator[float]:
+    while first < length:
+        yield first
+        first += PROBE_STEP
+    yield length
 
 
 @dataclass(frozen=True)
@@ -54,6 +65,18 @@ def identify(channels: dict[str, np.ndarray], min_voiced: float = 60.0) -> Langu
         return LanguageVerdict(None, [], "no speech windows")
     lang = decide(votes)
     return LanguageVerdict(lang, votes, f"{sum(1 for v in votes if v[0] == 'et')}/{len(votes)} windows Estonian")
+
+
+def identify_recording(channels: dict[str, np.ndarray]) -> LanguageVerdict:
+    length = max((len(s) for s in channels.values()), default=0) / audio.RATE
+    if length > LANGUAGE_PROBE:
+        for end in probe_ends(length):
+            stop = round(end * audio.RATE)
+            start = stop - int(LANGUAGE_PROBE * audio.RATE)
+            verdict = identify({name: samples[start:stop] for name, samples in channels.items()})
+            if verdict.language == "et":
+                return verdict
+    return identify(channels)
 
 
 def transcribe(path: Path, speaker: str, model: Path | None = None, language: str = "et", threads: int = 6) -> list[Segment]:

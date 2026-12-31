@@ -1,11 +1,12 @@
 """Live mode's language decision on a recording that is still growing."""
 
 import wave
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
-from granola_et import asr, audio, granola, jobs, live
+from granola_et import asr, audio, config, granola, jobs, live
 from granola_et.transcript import Segment
 
 RATE = audio.RATE
@@ -52,7 +53,7 @@ def test_a_quiet_recording_keeps_listening_until_it_ends(tmp_path, decide):
     assert decide(job, final=True) == "pending", "the after-the-meeting pass looks at all of it"
 
 
-def test_speech_older_than_five_minutes_does_not_decide_the_language(tmp_path, decide):
+def test_a_single_probe_excludes_speech_older_than_five_minutes(tmp_path, decide):
     job = recording(tmp_path / "20261210-120000.recording", quiet=0, talk=200, quiet_after=330)
     assert decide(job) == "listening"
 
@@ -72,7 +73,7 @@ def note(monkeypatch):
     def detect_language(clip):
         return ("et" if audio.load(clip).min() < -0.05 else "en", 0.99)
 
-    def transcribe(clip, speaker, threads):
+    def transcribe(clip, speaker, **kwargs):
         samples = audio.load(clip)
         segments = []
         for i in np.flatnonzero(np.abs(samples) > 0.5):
@@ -136,6 +137,69 @@ def finalize(path):
     """What the capture app does when the meeting ends."""
     jobs.write_json(path / "meta.json", {"id": jobs.job_id(path)})
     return path.rename(path.with_name(jobs.job_id(path)))
+
+
+@pytest.mark.parametrize("handoff", ["growing", "final", "stalled"], ids=["late-poll", "late-close", "batch-recovery"])
+def test_overdue_window_finds_speech_the_whole_recording_misses(tmp_path, monkeypatch, note, handoff):
+    monkeypatch.setattr(config, "QUEUE", tmp_path)
+    path = tmp_path / "20261210-120000.recording"
+    path.mkdir()
+    other = np.repeat(np.tile([0.1, 0.1, 0.1, 0.001], 150), RATE // 4)
+    et = np.repeat(np.tile([-0.1, -0.001], 150), RATE // 2)
+    mic = np.concatenate([other, np.zeros(150 * RATE), et, other, other]).astype(np.float32)
+    mic[int(10.25 * RATE)] = 0.9
+    mic[int(310.25 * RATE)] = -0.9
+    assert asr.identify({"mic": mic}).language == "other"
+    audio.write_samples(mic[:300 * RATE], path / "mic.wav")
+
+    def sleep(seconds):
+        if live.available(path) == 300:
+            audio.write_samples(mic, path / "mic.wav")
+            if handoff == "growing":
+                return
+        if handoff == "growing":
+            assert note == ["Microphone [00:00:10]: Hello"]
+        finalize(path)
+
+    if handoff == "stalled":
+        now = 0
+
+        def stall(seconds):
+            nonlocal now
+            now += 1801
+
+        monkeypatch.setattr(live, "time", SimpleNamespace(monotonic=lambda: now, sleep=stall))
+        assert live.run(path) == "listening"
+        audio.write_samples(mic, path / "mic.wav")
+        assert jobs.process(finalize(path)) == "imported"
+    else:
+        monkeypatch.setattr(live.time, "sleep", sleep)
+        assert live.run(path) == "imported"
+    assert note == ["Microphone [00:00:10]: Hello", "Microphone [00:05:10]: Tere"]
+
+
+@pytest.mark.parametrize("longer", ["mic", "system"], ids=["mic-tail", "system-tail"])
+@pytest.mark.parametrize("recover", [False, True], ids=["final-probe", "resume-live"])
+def test_final_note_includes_speech_after_the_other_channel_ends(tmp_path, monkeypatch, note, few_polls, longer, recover):
+    monkeypatch.setattr(config, "QUEUE", tmp_path)
+    path = tmp_path / "20261210-120000.recording"
+    path.mkdir()
+    short = np.repeat(np.tile([0.1, 0.001], 16), RATE // 2)[:15 * RATE + 1]
+    short[int(2.25 * RATE)] = 0.9
+    tail = np.repeat(np.tile([-0.1, -0.001], 150), RATE // 2)
+    long = np.concatenate([np.zeros(210 * RATE), tail])
+    long[int(310.25 * RATE)] = -0.9
+    shorter = "system" if longer == "mic" else "mic"
+    audio.write_samples(short, path / f"{shorter}.wav")
+    audio.write_samples(long, path / f"{longer}.wav")
+    assert live.available(path) == len(short) / RATE
+    if recover:
+        jobs.write_json(path / "state.json", {"status": "live", "committed": 0.0, "pending": []})
+        assert jobs.process(finalize(path)) == "imported"
+    else:
+        assert live.run(finalize(path)) == "imported"
+    speakers = {"mic": "Microphone", "system": "System audio"}
+    assert note == [f"{speakers[shorter]} [00:00:02]: Hello", f"{speakers[longer]} [00:05:10]: Tere"]
 
 
 @pytest.fixture

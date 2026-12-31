@@ -7,7 +7,7 @@ from select import select
 
 import pytest
 
-from granola_et import jobs
+from granola_et import config, jobs
 
 # Runs one command in a child process and prints the priority it had asked macOS for when the work began.
 SCRIPT = """
@@ -32,7 +32,7 @@ def test_transcription_keeps_normal_priority(args, tmp_path):
 
 
 BATCH_SCRIPT = """
-import fcntl, sys
+import fcntl, os, sys
 from pathlib import Path
 from granola_et import cli, config, granola, jobs
 
@@ -40,7 +40,9 @@ granola.login = lambda: None
 flock = fcntl.flock
 
 def announce_wait(fh, operation):
-    if sys.argv[1] == "process" and Path(fh.name) == config.QUEUE / "busy" / ".job.lock":
+    if "ANNOUNCE_QUEUE" in os.environ and Path(fh.name) == config.QUEUE / ".lock":
+        print("waiting for queue", file=sys.stderr, flush=True)
+    if sys.argv[1] == "process" and operation == fcntl.LOCK_EX and Path(fh.name) == config.QUEUE / "busy" / ".job.lock":
         print("waiting for busy job", flush=True)
     return flock(fh, operation)
 
@@ -103,3 +105,27 @@ def test_explicit_process_waits_for_live_without_blocking_another_job(batch_queu
         stdout, stderr = waiting.communicate(timeout=5)
         assert waiting.returncode == 0, stderr
         assert stdout.strip() == "done-live"
+
+
+@pytest.mark.parametrize("command", ["drain", "login", "process"], ids=["drain", "login", "explicit"])
+def test_queue_first_worker_can_finish_both_jobs_during_an_update(batch_queue, monkeypatch, command):
+    queue, env = batch_queue
+    monkeypatch.setattr(config, "QUEUE", queue)
+    busy, ready = queue / "busy", queue / "ready"
+    args = [command, str(ready)] if command == "process" else [command]
+    with ExitStack() as cleanup:
+        with jobs.queue_lock():
+            with jobs.job_lock(busy):
+                worker = cleanup.enter_context(subprocess.Popen(
+                    [sys.executable, "-c", BATCH_SCRIPT, *args], env={**env, "ANNOUNCE_QUEUE": "1"},
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                ))
+                cleanup.callback(worker.kill)
+                assert select([worker.stderr], [], [], 5)[0]
+                assert worker.stderr.readline().strip() == "waiting for queue"
+                shutil.rmtree(busy)
+            with jobs.job_lock(ready, blocking=False):
+                shutil.rmtree(ready)
+        stdout, stderr = worker.communicate(timeout=5)
+        assert worker.returncode == 0, stderr
+        assert stdout.strip().endswith("done-live" if command == "process" else "{}")

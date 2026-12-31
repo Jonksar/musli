@@ -27,7 +27,6 @@ from .transcript import Segment
 POLL = float(os.environ.get("GRANOLA_ET_LIVE_POLL", "10"))
 MIN_CHUNK, MAX_CHUNK = 15.0, 60.0
 WAIT_FOR = 25.0  # seconds of new audio before cutting a live chunk
-LANGUAGE_PROBE = 300.0  # look at no more than the latest 5 minutes to decide the language
 STALL = 1800.0  # files stopped growing for 30 minutes without a finalize: the capture app died
 THREADS = 4  # leave room for Granola and the call app
 
@@ -43,12 +42,12 @@ def resolve(path: Path) -> Path | None:
     return final if final.exists() else None
 
 
-def available(job: Path) -> float:
-    """Seconds written on every channel that exists so far."""
+def available(job: Path, *, final: bool = False) -> float:
+    """Common duration while growing, full duration once closed."""
     lengths = [audio.available_seconds(job / f"{c}.wav") for c in CHANNELS if (job / f"{c}.wav").exists()]
     if not job.exists():
         raise FileNotFoundError(job)
-    return min(lengths, default=0.0)
+    return (max if final else min)(lengths, default=0.0)
 
 
 def run(path: Path) -> str:
@@ -70,7 +69,8 @@ def _run(path: Path) -> str:
     write_json(path / "state.json", state)
     log.info("%s: live mode started", path.name)
     last_growth, last_len = time.monotonic(), -1.0
-    next_check = 0.0
+    next_check = asr.LANGUAGE_PROBE
+    decided = "listening"
     while True:
         job = resolve(path)
         if job is None:
@@ -78,18 +78,22 @@ def _run(path: Path) -> str:
         meta = read_json(job / "meta.json")
         final = bool(meta)
         try:
-            length = available(job)
+            length = available(job, final=final)
             if length != last_len:
                 last_growth, last_len = time.monotonic(), length
             elif time.monotonic() - last_growth > STALL:
                 log.warning("%s: recording stopped growing; leaving it for the after-the-meeting pass", job.name)
                 return state["status"]
-            if state["status"] == "listening" and (final or length >= next_check):
-                decided = _decide_language(job, state, length, final)
-                if decided == "other":
-                    next_check = length + LANGUAGE_PROBE / 2
-                if decided == "pending":  # not Estonian or unsure: the after-the-meeting pass decides
-                    return decided
+            if state["status"] == "listening":
+                for end in asr.probe_ends(length, next_check):
+                    if not final and decided == "other" and end < next_check:
+                        break
+                    decided = _decide_language(job, state, end, final and end == length)
+                    if decided == "pending":
+                        return decided
+                    if decided == "live":
+                        break
+                    next_check = end + asr.PROBE_STEP
             if state["status"] == "live" and final:
                 if meta.get("ended_at"):
                     state["ended_at"] = jobs.local_iso(meta["ended_at"])
@@ -120,7 +124,7 @@ def _run(path: Path) -> str:
 
 
 def _decide_language(job: Path, state: dict, length: float, final: bool) -> str:
-    start = max(0.0, length - LANGUAGE_PROBE)
+    start = max(0.0, length - asr.LANGUAGE_PROBE)
     channels = {c: audio.read_range(job / f"{c}.wav", start, length) for c in CHANNELS if (job / f"{c}.wav").exists()}
     if not job.exists():
         raise FileNotFoundError(job)
@@ -143,7 +147,7 @@ def _decide_language(job: Path, state: dict, length: float, final: bool) -> str:
 
 def advance(job: Path, state: dict, final: bool) -> None:
     """Transcribe the next piece after state["committed"] and send what is ready."""
-    end = available(job)
+    end = available(job, final=final)
     start = state["committed"]
     if final:
         cut = end if end - start <= MAX_CHUNK * 5 else _cut(job, start, end, MAX_CHUNK * 5)
@@ -161,7 +165,7 @@ def advance(job: Path, state: dict, final: bool) -> None:
 
 def finish(job: Path, state: dict) -> None:
     """Recording is over: transcribe whatever is left and close the note."""
-    end = available(job)
+    end = available(job, final=True)
     while state["committed"] < end - 0.01:
         advance(job, state, final=True)
     jobs.send_lines(job, state, final=True)

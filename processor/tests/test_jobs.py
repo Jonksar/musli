@@ -1,10 +1,13 @@
 import contextlib
+import fcntl
 import html
 import json
 import os
 import time
 import wave
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+from threading import Event
 from types import SimpleNamespace
 
 import numpy as np
@@ -174,14 +177,49 @@ def test_a_folder_without_a_time_in_its_name_expires_by_its_age_on_disk(queue):
     assert jobs.expire(job)
 
 
-def test_drain_preserves_the_expiry_age_when_creating_a_job_lock(queue, monkeypatch):
+def test_drain_checks_expiry_after_waiting_for_the_queue(queue, monkeypatch, clock):
+    job = make_job(queue)
+    jobs.write_json(job / "meta.json", {"started_at": (jobs._now() - timedelta(days=6, hours=23)).isoformat()})
+    queue_lock = jobs.queue_lock
+
+    @contextlib.contextmanager
+    def delayed_lock():
+        with queue_lock():
+            clock(hours=2)
+            yield
+
+    monkeypatch.setattr(jobs, "queue_lock", delayed_lock)
+    monkeypatch.setattr(jobs, "_process", lambda *a, **k: pytest.fail("expired job reached processing"))
+    assert jobs.drain() == {}
+    assert not job.exists()
+
+
+def test_competing_drains_preserve_the_expiry_age_when_creating_a_job_lock(queue, monkeypatch):
     job = queue / "notes"
     job.mkdir()
     old = time.time() - 8 * 86400
     os.utime(job, (old, old))
     monkeypatch.setattr(jobs, "_process", lambda *a, **k: pytest.fail("expired job reached _process"))
 
-    assert jobs.drain() == {}
+    created, competing = Event(), Event()
+    flock = fcntl.flock
+
+    def coordinate(fh, operation):
+        if created.is_set():
+            if fh.name == str(queue / ".lock"):
+                competing.set()
+        elif fh.name == str(job / ".job.lock"):
+            created.set()
+            assert competing.wait(5)
+        return flock(fh, operation)
+
+    monkeypatch.setattr(fcntl, "flock", coordinate)
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        first = workers.submit(jobs.drain)
+        assert created.wait(5)
+        second = workers.submit(jobs.drain)
+        assert first.result(timeout=5) == {}
+        assert second.result(timeout=5) == {}
     assert not job.exists()
 
 

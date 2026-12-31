@@ -127,11 +127,11 @@ def write_samples(samples: np.ndarray, out: Path) -> None:
 def quietest_point(channels: list[np.ndarray], start: float) -> float:
     """Time (s, offset by `start`) of the latest 300 ms stretch that is about as quiet as the quietest
     one across all channels: a pause, where a chunk can be cut without splitting a word."""
-    levels = [frame_dbfs(c) for c in channels if len(c)]
-    if not levels:
+    n = max(map(len, channels), default=0)
+    if n < FRAME:
         return start
-    n = min(len(lv) for lv in levels)
-    level = np.max(np.stack([lv[:n] for lv in levels]), axis=0)
+    levels = [frame_dbfs(c if len(c) == n else np.pad(c, (0, n - len(c)))) for c in channels]
+    level = np.max(np.stack(levels), axis=0)
     smooth = np.convolve(level, np.ones(10) / 10, mode="same")
-    best = np.flatnonzero(smooth <= smooth.min() + 3)[-1]
+    best = int(np.flatnonzero(smooth <= smooth.min() + 3)[-1])
     return start + best * FRAME / RATE

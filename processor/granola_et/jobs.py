@@ -104,7 +104,7 @@ def transcribe_job(job: Path, state: dict) -> None:
         path = job / f"{name}.wav"
         if audio.ensure_readable(path):
             channels[name] = audio.load(path)
-    verdict = asr.identify(channels)
+    verdict = asr.identify_recording(channels) if state["status"] == "listening" else asr.identify(channels)
     log.info("%s: language %s (%s)", job.name, verdict.language, verdict.reason)
     state["language"] = verdict.language
     state["language_reason"] = verdict.reason
@@ -296,7 +296,7 @@ def job_lock(job: Path, *, blocking: bool = True):
 
 @contextmanager
 def _batch_job_lock(job: Path, *, blocking: bool):
-    """Acquire the job lock before the queue lock, handling races only during acquisition."""
+    """Handle a missing or busy job only during lock acquisition."""
     with ExitStack() as locks:
         try:
             locks.enter_context(job_lock(job, blocking=blocking))
@@ -313,11 +313,14 @@ def _batch_job_lock(job: Path, *, blocking: bool):
 
 def process(job: Path, force: bool = False) -> str:
     """Advance one finished job as far as it can go. Returns its status."""
-    with _batch_job_lock(job, blocking=True) as ready:
-        if not ready:
-            return "done-live"
+    while True:
         with queue_lock():
-            return _process(job, force)
+            with _batch_job_lock(job, blocking=False) as ready:
+                if ready:
+                    return _process(job, force)
+        with _batch_job_lock(job, blocking=True) as ready:
+            if not ready:
+                return "done-live"
 
 
 def _process(job: Path, force: bool) -> str:
@@ -325,15 +328,13 @@ def _process(job: Path, force: bool) -> str:
 
     state = read_json(job / "state.json")
     meta = read_json(job / "meta.json")
-    state.setdefault("status", "pending")
-    if state["status"] == "listening":  # live processor stopped before deciding the language
-        state["status"] = "pending"
+    state.setdefault("status", "listening")
     if meta.get("ended_at"):
         state["ended_at"] = local_iso(meta["ended_at"])
     if not force and state.get("next_attempt") and datetime.fromisoformat(state["next_attempt"]) > _now():
         return "waiting"
     try:
-        if state["status"] == "pending":
+        if state["status"] in ("listening", "pending"):
             transcribe_job(job, state)
             write_json(job / "state.json", state)
             _delete_audio(job)  # audio is not needed once transcribed or skipped
@@ -398,12 +399,12 @@ def expire(job: Path, *, fallback_mtime: float | None = None) -> bool:
 def drain() -> dict[str, str]:
     results = {}
     for job in jobs():
-        try:
-            mtime = job.stat().st_mtime  # Creating .job.lock can change the fallback age.
-        except FileNotFoundError:
-            continue
-        with _batch_job_lock(job, blocking=False) as ready:
-            if ready and not expire(job, fallback_mtime=mtime):
-                with queue_lock():
+        with queue_lock():
+            try:
+                mtime = job.stat().st_mtime  # Creating .job.lock can change the fallback age.
+            except FileNotFoundError:
+                continue
+            with _batch_job_lock(job, blocking=False) as ready:
+                if ready and not expire(job, fallback_mtime=mtime):
                     results[job.name] = _process(job, force=False)
     return results
