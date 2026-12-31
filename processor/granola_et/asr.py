@@ -17,6 +17,7 @@ from .transcript import Segment
 
 LANGUAGE_PROBE = 300.0
 PROBE_STEP = LANGUAGE_PROBE / 2
+DetectionCache = dict[tuple[str, int, int], tuple[str, float]]
 
 
 def probe_ends(length: float, first: float = LANGUAGE_PROBE) -> Iterator[float]:
@@ -50,17 +51,25 @@ def decide(votes: list[tuple[str, float]], min_share: float = 0.5) -> str:
     return "et" if votes and et / len(votes) >= min_share else "other"
 
 
-def identify(channels: dict[str, np.ndarray], min_voiced: float = 60.0) -> LanguageVerdict:
+def identify(channels: dict[str, np.ndarray], min_voiced: float = 60.0, *,
+             cache: DetectionCache | None = None, offset: int = 0) -> LanguageVerdict:
     voiced = sum(audio.voiced_seconds(s) for s in channels.values())
     if voiced < min_voiced:
         return LanguageVerdict(None, [], f"only {voiced:.0f}s of speech")
-    votes: list[tuple[str, float]] = []
+    if cache is None:
+        cache = {}
+    votes = []
     with tempfile.TemporaryDirectory() as tmp:
         for name, samples in channels.items():
             for start in audio.probe_windows(samples, count=4):
-                clip = Path(tmp) / f"{name}-{start}.wav"
-                audio.write_samples(samples[start * audio.RATE : (start + 30) * audio.RATE], clip)
-                votes.append(detect_language(clip))
+                begin = start * audio.RATE
+                window = samples[begin : begin + 30 * audio.RATE]
+                key = name, offset + begin, len(window)
+                if key not in cache:
+                    clip = Path(tmp) / f"{name}-{start}.wav"
+                    audio.write_samples(window, clip)
+                    cache[key] = detect_language(clip)
+                votes.append(cache[key])
     if not votes:
         return LanguageVerdict(None, [], "no speech windows")
     lang = decide(votes)
@@ -69,14 +78,17 @@ def identify(channels: dict[str, np.ndarray], min_voiced: float = 60.0) -> Langu
 
 def identify_recording(channels: dict[str, np.ndarray]) -> LanguageVerdict:
     length = max((len(s) for s in channels.values()), default=0) / audio.RATE
-    if length > LANGUAGE_PROBE:
-        for end in probe_ends(length):
-            stop = round(end * audio.RATE)
-            start = stop - int(LANGUAGE_PROBE * audio.RATE)
-            verdict = identify({name: samples[start:stop] for name, samples in channels.items()})
-            if verdict.language == "et":
-                return verdict
-    return identify(channels)
+    if length <= LANGUAGE_PROBE:
+        return identify(channels)
+    cache: DetectionCache = {}
+    for end in probe_ends(length):
+        stop = round(end * audio.RATE)
+        start = stop - int(LANGUAGE_PROBE * audio.RATE)
+        window = {name: samples[start:stop] for name, samples in channels.items()}
+        verdict = identify(window, cache=cache, offset=start)
+        if verdict.language == "et":
+            return verdict
+    return identify(channels, cache=cache)
 
 
 def transcribe(path: Path, speaker: str, model: Path | None = None, language: str = "et", threads: int = 6) -> list[Segment]:

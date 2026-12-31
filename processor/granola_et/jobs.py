@@ -150,6 +150,8 @@ def send_lines(job: Path, state: dict, final: bool) -> None:
     earlier refusal is something else, and a new note whose first part was never confirmed may exist all the
     same. A first part that certainly created nothing does not count.
     """
+    if not final and (state.get("unconfirmed") or {}).get("whole"):
+        return
     try:
         if state.get("restarted_at") and state["parts_sent"] == 0:
             raise granola.ImportExpired("the first part of the new note was not confirmed")

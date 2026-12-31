@@ -25,18 +25,29 @@ def rate_harness(tmp_path_factory):
     ("nominal", 3), ("initial", 2), ("down", 3), ("up", 3), ("registration", 3), ("stop", 2),
     ("initial-untimed", 2), ("down-untimed", 3), ("up-untimed", 3), ("stop-untimed", 2),
     ("return", 3), ("registration-return", 3), ("registration-untimed", 2), ("stop-fallback-untimed", 2),
+    ("down-listener", 2), ("up-listener", 2), ("down-timer", 2), ("up-timer", 2),
+    ("down-tail-before", 1), ("up-tail-before", 1), ("down-tail-after", 1), ("up-tail-after", 1),
+    ("down-tail-queued", 1), ("up-tail-queued", 1), ("down-tail-untimed", 1), ("up-tail-untimed", 1),
+    ("down-tail-settle", 1),
 ])
 def test_aggregate_rate_preserves_tone_and_timing(rate_harness, tmp_path, fault, seconds):
     wav = tmp_path / "tone.wav"
     subprocess.run([rate_harness, fault, wav], check=True, timeout=15)
     samples = audio.load(wav)
-    assert len(samples) / 16000 == pytest.approx(seconds, abs=0.008)
+    tail = "-tail-" in fault
+    assert len(samples) / 16000 == pytest.approx(seconds + (0.02 if tail else 0), abs=0.008)
     for second in range(seconds):
         onsets = []
         for half in (0, 8000):
             start = second * 16000 + half
             pulse = samples[start:start + 8000]
             onsets.append((start + np.flatnonzero(np.abs(pulse) > 0.15)[0]) / 16000)
-            spectrum = np.abs(np.fft.rfft(pulse[2400:4000]))
-            assert np.fft.rfftfreq(1600, 1 / 16000)[spectrum.argmax()] == pytest.approx(6500, abs=10)
+            assert peak_frequency(pulse[2400:4000]) == pytest.approx(6500, abs=10)
         assert onsets == pytest.approx([second + 0.1, second + 0.6], abs=0.005)
+    if tail:
+        assert peak_frequency(samples[seconds * 16000:]) == pytest.approx(6500, abs=100)
+
+
+def peak_frequency(samples):
+    spectrum = np.abs(np.fft.rfft(samples))
+    return np.fft.rfftfreq(len(samples), 1 / 16000)[spectrum.argmax()]

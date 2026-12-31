@@ -9,6 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from threading import Barrier
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -114,11 +115,8 @@ def test_failed_batch_transcription_is_pending_until_retry(queue, estonian, monk
     fake = FakeGranola()
     monkeypatch.setattr(granola, "import_part", fake.import_part)
 
-    def fail(*args, **kwargs):
-        raise RuntimeError("transcription unavailable")
-
     with monkeypatch.context() as m:
-        m.setattr(asr, "transcribe", fail)
+        m.setattr(asr, "transcribe", Mock(side_effect=RuntimeError("transcription unavailable")))
         assert jobs.process(job) == "failed"
     assert cli.main(["status"]) == 0
     assert capsys.readouterr().out.split()[1] == "pending"
@@ -216,13 +214,17 @@ def test_drain_checks_expiry_after_waiting_for_the_queue(queue, monkeypatch, clo
     assert not job.exists()
 
 
-def test_competing_drains_preserve_the_expiry_age_before_lock_creation(queue, monkeypatch):
+@pytest.fixture
+def expired_folder(queue):
     job = queue / "notes"
     job.mkdir()
     old = time.time() - 8 * 86400
     os.utime(job, (old, old))
-    monkeypatch.setattr(jobs, "_process", lambda *a, **k: pytest.fail("expired job reached _process"))
+    return job
 
+
+def test_competing_drains_preserve_the_expiry_age_before_lock_creation(queue, expired_folder, monkeypatch):
+    monkeypatch.setattr(jobs, "_process", lambda *a, **k: pytest.fail("expired job reached _process"))
     competing = Barrier(2, timeout=5)
     flock = fcntl.flock
 
@@ -233,18 +235,12 @@ def test_competing_drains_preserve_the_expiry_age_before_lock_creation(queue, mo
 
     monkeypatch.setattr(fcntl, "flock", coordinate)
     with ThreadPoolExecutor(max_workers=2) as workers:
-        first = workers.submit(jobs.drain)
-        second = workers.submit(jobs.drain)
-        assert first.result(timeout=5) == {}
-        assert second.result(timeout=5) == {}
-    assert not job.exists()
+        drains = [workers.submit(jobs.drain) for _ in range(2)]
+        assert [drain.result(timeout=5) for drain in drains] == [{}, {}]
+    assert not expired_folder.exists()
 
 
-def test_interrupted_drain_cannot_refresh_an_expired_folder(queue, monkeypatch):
-    expired = queue / "notes"
-    expired.mkdir()
-    old = time.time() - 8 * 86400
-    os.utime(expired, (old, old))
+def test_interrupted_drain_cannot_refresh_an_expired_folder(queue, expired_folder, monkeypatch):
     ready = queue / "ready"
     ready.mkdir()
     jobs.write_json(ready / "state.json", {"next_attempt": (jobs._now() + timedelta(hours=1)).isoformat()})
@@ -255,12 +251,11 @@ def test_interrupted_drain_cannot_refresh_an_expired_folder(queue, monkeypatch):
             raise InterruptedError
         return flock(fh, operation)
 
-    with monkeypatch.context() as m:
+    with monkeypatch.context() as m, pytest.raises(InterruptedError):
         m.setattr(fcntl, "flock", interrupt)
-        with pytest.raises(InterruptedError):
-            jobs.drain()
+        jobs.drain()
     assert jobs.drain() == {"ready": "waiting"}
-    assert not expired.exists()
+    assert not expired_folder.exists()
 
 
 def test_process_handles_a_job_removed_before_opening_its_lock(queue, monkeypatch):
@@ -276,14 +271,10 @@ def test_process_handles_a_job_removed_before_opening_its_lock(queue, monkeypatc
     assert jobs.process(job) == "done-live"
 
 
-@pytest.mark.parametrize("error", [BlockingIOError, FileNotFoundError])
+@pytest.mark.parametrize("error", [BlockingIOError, FileNotFoundError], ids=["busy", "missing"])
 def test_drain_propagates_batch_errors(queue, monkeypatch, error):
     (queue / "ready").mkdir()
-
-    def fail(job, force):
-        raise error("batch failed")
-
-    monkeypatch.setattr(jobs, "_process", fail)
+    monkeypatch.setattr(jobs, "_process", Mock(side_effect=error("batch failed")))
     with pytest.raises(error, match="batch failed"):
         jobs.drain()
 

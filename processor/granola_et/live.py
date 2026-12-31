@@ -80,6 +80,7 @@ def _run(path: Path) -> str:
 
     next_check = asr.LANGUAGE_PROBE
     defer_until = 0.0
+    detections: asr.DetectionCache = {}
     while True:
         job = resolve(path)
         if job is None:
@@ -99,7 +100,7 @@ def _run(path: Path) -> str:
                 for end in asr.probe_ends(length, next_check):
                     if not final and end < min(defer_until, next_check):
                         break
-                    decided = _decide_language(job, state, end, final and end == length)
+                    decided = _decide_language(job, state, end, final and end == length, detections)
                     if not final and stalled(available(job)):
                         return state["status"]
                     if decided == "pending":
@@ -141,14 +142,12 @@ def _notify_login(job: Path, state: dict) -> None:
         jobs.save_after_failed_call(job, state)
 
 
-def _decide_language(job: Path, state: dict, length: float, final: bool) -> str:
+def _decide_language(job: Path, state: dict, length: float, final: bool, cache: asr.DetectionCache) -> str:
     start = max(0.0, length - asr.LANGUAGE_PROBE)
     channels = {c: audio.read_range(job / f"{c}.wav", start, length) for c in CHANNELS if (job / f"{c}.wav").exists()}
     if not job.exists():
         raise FileNotFoundError(job)
-    if sum(audio.voiced_seconds(s) for s in channels.values()) < 60 and not final:
-        return "listening"  # not enough speech yet
-    verdict = asr.identify(channels)
+    verdict = asr.identify(channels, cache=cache, offset=int(start * audio.RATE))
     log.info("%s: live language check after %.0fs: %s (%s)", job.name, length, verdict.language, verdict.reason)
     if verdict.language == "et":
         state.update(status="live", language="et", language_reason=verdict.reason)
