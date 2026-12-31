@@ -109,10 +109,7 @@ def _run(path: Path) -> str:
             else:  # the capture app renamed <id>.recording to <id> mid-step; state is still in memory
                 log.info("%s: folder renamed during a step; continuing", path.name)
         except granola.NeedsLogin:
-            if not state.get("notified_login"):
-                jobs.notify("Estonian transcript is being written. Run `granola-et login` so it can reach Granola.")
-                state["notified_login"] = True
-                jobs.save_after_failed_call(job, state)
+            _notify_login(job, state)
         except jobs.TooSoonToAsk:
             pass
         except Exception:
@@ -121,6 +118,13 @@ def _run(path: Path) -> str:
             log.warning("%s: recording stopped growing; leaving it for the after-the-meeting pass", job.name)
             return state["status"]
         time.sleep(POLL)
+
+
+def _notify_login(job: Path, state: dict) -> None:
+    if not state.get("notified_login"):
+        jobs.notify("Estonian transcript is being written. Run `granola-et login` so it can reach Granola.")
+        state["notified_login"] = True
+        jobs.save_after_failed_call(job, state)
 
 
 def _decide_language(job: Path, state: dict, length: float, final: bool) -> str:
@@ -166,19 +170,24 @@ def advance(job: Path, state: dict, final: bool) -> None:
             state["pending"].extend(lines)
             state["committed"] = cut
             write_json(job / "state.json", state)
-        if send_error is None:
+        if send_error is None or time.monotonic() >= next_poll:
             previous_attempt = state.get("unconfirmed")
             try:
                 jobs.send_lines(job, state, final=final and not ready())
             except Exception as exc:
                 send_error = exc
+                next_poll = time.monotonic() + POLL
+            else:
+                send_error = None
         if not final and job.exists():
             end = available(job)
         if not ready():
             if send_error is not None:
                 raise send_error
             return
-        if isinstance(send_error, jobs.TooSoonToAsk):
+        if isinstance(send_error, granola.NeedsLogin):
+            _notify_login(job, state)
+        elif isinstance(send_error, jobs.TooSoonToAsk):
             send_error = None
         elif send_error is not None and state.get("unconfirmed") and state["unconfirmed"] is not previous_attempt:
             log.error("%s: first part not confirmed", job.name, exc_info=send_error)
