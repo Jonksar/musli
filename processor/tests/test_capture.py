@@ -21,8 +21,8 @@ def rate_harness(tmp_path_factory):
     return executable
 
 
-@pytest.mark.parametrize("fault", ["initial", "down", "up", "registration", "stop"])
-def test_rate_recovers_without_another_notification(rate_harness, tmp_path, fault):
+@pytest.mark.parametrize("fault", ["nominal", "initial", "down", "up", "registration", "stop"])
+def test_aggregate_rate_preserves_tone_and_timing(rate_harness, tmp_path, fault):
     wav = tmp_path / "tone.wav"
     subprocess.run([rate_harness, fault, wav], check=True, timeout=15)
     samples = audio.load(wav)

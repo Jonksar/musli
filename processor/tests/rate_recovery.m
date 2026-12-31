@@ -5,7 +5,7 @@
 
 enum { Tap = 11, Aggregate = 22, TapRate = 44100 };
 static Float64 nominal;
-static BOOL failRead, failRegistration;
+static BOOL failRead, failRegistration, nominalOnly;
 static unsigned reads;
 static AudioObjectPropertyListenerBlock rateChanged, outputChanged;
 static dispatch_queue_t ioQueue;
@@ -95,8 +95,8 @@ static void emitTone(AudioDeviceIOBlock input, UInt32 rate, int second, UInt32 f
             }
             AudioTimeStamp time = { .mFlags = kAudioTimeStampSampleTimeValid | kAudioTimeStampHostTimeValid,
                 .mSampleTime = frame + n * frames, .mHostTime = [AVAudioTime hostTimeForSeconds:1 + second + n * 0.02] };
-            if (n == 3 || n == 49) time.mFlags = 0;
             if (n == 12) time.mFlags = kAudioTimeStampHostTimeValid;
+            if (nominalOnly || n == 3 || n == 49) time.mFlags = 0;
             if (n == 20) time.mSampleTime += frames;
             if (n == 12 || n == 20) time.mHostTime += [AVAudioTime hostTimeForSeconds:0.02];
             input(&now, pcm.audioBufferList, &time, pcm.mutableAudioBufferList, &now);
@@ -119,6 +119,7 @@ int main(int argc, const char **argv) {
         assert(!rateChanged && !outputChanged);
 
         BOOL initial = !strcmp(argv[1], "initial"), up = !strcmp(argv[1], "up");
+        nominalOnly = !strcmp(argv[1], "nominal");
         failRead = initial;
         failRegistration = !strcmp(argv[1], "registration");
         nominal = initial || up ? 24000 : 48000;
@@ -128,7 +129,7 @@ int main(int argc, const char **argv) {
         if (first) emitTone(inputBlock, first, 0, 0);
         nominal = up ? 48000 : 24000;
         if (!initial && !failRegistration) {
-            failRead = YES;
+            failRead = !nominalOnly;
             rateChanged(0, NULL);
             assert(!failRead);
         }

@@ -328,15 +328,6 @@ def retry_due(state: dict) -> bool:
     return not state.get("next_attempt") or datetime.fromisoformat(state["next_attempt"]) <= _now()
 
 
-def record_failure(job: Path, state: dict, exc: Exception) -> None:
-    attempts = state.get("attempts", 0) + 1
-    state["attempts"] = attempts
-    state["last_error"] = f"{type(exc).__name__}: {str(exc)[:300]}"
-    state["next_attempt"] = (_now() + min(timedelta(minutes=5 * 2**attempts), timedelta(hours=6))).isoformat()
-    write_json(job / "state.json", state)
-    log.exception("%s: attempt %d failed", job.name, attempts)
-
-
 def _process(job: Path, force: bool) -> str:
     from . import live
 
@@ -349,17 +340,45 @@ def _process(job: Path, force: bool) -> str:
         state["ended_at"] = local_iso(meta["ended_at"])
     if not force and not retry_due(state):
         return "waiting"
+    failure = None
+
+    def send(final: bool) -> bool:
+        nonlocal failure
+        if failure and not retry_due(state):
+            return False
+        failure = None
+        try:
+            send_lines(job, state, final)
+        except TooSoonToAsk:
+            if final:
+                raise
+        except Exception as exc:
+            failure = record_failure(job, state, exc)
+        return failure is None
+
     try:
         if state["status"] == "pending":
             transcribe_job(job, state)
             write_json(job / "state.json", state)
             _delete_audio(job)  # audio is not needed once transcribed or skipped
         if state["status"] == "live":  # live processor stopped early: finish the remainder now
-            if not live.finish(job, state):
-                return "failed"
+            live.finish(job, state, batch_send=send)
         if state["status"] == "transcribed":
-            send_lines(job, state, final=True)
-    except granola.NeedsLogin:
+            send(True)
+    except TooSoonToAsk:
+        return "waiting"
+    except Exception as exc:
+        return failure or record_failure(job, state, exc)
+    if failure:
+        return failure
+    if state["status"] in ("imported", "skipped"):
+        shutil.rmtree(job, ignore_errors=True)
+        log.info("%s: %s, job removed", job.name, state["status"])
+    return state["status"]
+
+
+def record_failure(job: Path, state: dict, exc: Exception) -> str:
+    if isinstance(exc, granola.NeedsLogin):
         state["status_detail"] = "needs-login"
         state["next_attempt"] = (_now() + timedelta(minutes=30)).isoformat()
         write_json(job / "state.json", state)
@@ -369,15 +388,14 @@ def _process(job: Path, force: bool) -> str:
             write_json(job / "state.json", state)
         log.info("%s: waiting for Granola sign-in", job.name)
         return "needs-login"
-    except TooSoonToAsk:
-        return "waiting"
-    except Exception as exc:
-        record_failure(job, state, exc)
+    else:
+        attempts = state.get("attempts", 0) + 1
+        state["attempts"] = attempts
+        state["last_error"] = f"{type(exc).__name__}: {str(exc)[:300]}"
+        state["next_attempt"] = (_now() + min(timedelta(minutes=5 * 2**attempts), timedelta(hours=6))).isoformat()
+        write_json(job / "state.json", state)
+        log.exception("%s: attempt %d failed", job.name, attempts)
         return "failed"
-    if state["status"] in ("imported", "skipped"):
-        shutil.rmtree(job, ignore_errors=True)
-        log.info("%s: %s, job removed", job.name, state["status"])
-    return state["status"]
 
 
 def jobs() -> list[Path]:

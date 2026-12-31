@@ -47,12 +47,15 @@ def announce_wait(fh, operation):
     return flock(fh, operation)
 
 def process(job, force):
-    with open(config.QUEUE / ".lock", "a") as lock:
-        try:
-            flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            return "processed"
-    raise AssertionError("batch work requires the queue lock")
+    for path in (config.QUEUE / ".lock", job / ".job.lock"):
+        with path.open("a") as lock:
+            try:
+                flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                continue
+            raise AssertionError(f"batch work requires {path}")
+    (job / "processed").touch(exist_ok=False)
+    return "processed"
 
 fcntl.flock = announce_wait
 jobs._process = process
@@ -83,7 +86,8 @@ def test_drain_skips_busy_jobs_even_if_expired(batch_queue, command, expired):
     assert json.loads(out.stdout[out.stdout.index("{"):]) == {"ready": "processed"}
 
 
-def test_explicit_process_waits_for_live_without_blocking_another_job(batch_queue):
+@pytest.mark.parametrize("pending", [False, True])
+def test_explicit_process_waits_for_live_without_blocking_another_job(batch_queue, pending):
     queue, env = batch_queue
     busy = queue / "busy"
     command = [sys.executable, "-c", BATCH_SCRIPT, "process"]
@@ -100,11 +104,15 @@ def test_explicit_process_waits_for_live_without_blocking_another_job(batch_queu
                                  text=True, timeout=5, check=True)
             assert out.stdout.strip() == "processed"
             assert waiting.poll() is None
-            shutil.rmtree(busy)  # Live completes and removes the folder while holding the job lock.
+            if pending:
+                jobs.write_json(busy / "state.json", {"status": "pending"})
+            else:
+                shutil.rmtree(busy)
 
         stdout, stderr = waiting.communicate(timeout=5)
         assert waiting.returncode == 0, stderr
-        assert stdout.strip() == "done-live"
+        assert stdout.strip() == ("processed" if pending else "done-live")
+        assert (busy / "processed").exists() == pending
 
 
 @pytest.mark.parametrize("command", ["drain", "login", "process"], ids=["drain", "login", "explicit"])

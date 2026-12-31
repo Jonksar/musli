@@ -1,6 +1,5 @@
 """Live mode's language decision on a recording that is still growing."""
 
-import wave
 from datetime import timedelta
 from types import SimpleNamespace
 
@@ -13,30 +12,25 @@ from granola_et.transcript import Segment
 RATE = audio.RATE
 
 
+@pytest.fixture
+def path(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "QUEUE", tmp_path)
+    folder = tmp_path / "20261210-120000.recording"
+    folder.mkdir()
+    return folder
+
+
 def recording(path, quiet, talk, quiet_after=0):
     """`quiet` seconds of room noise, `talk` seconds of loud half-second bursts, then `quiet_after` of noise."""
     bursts = np.repeat(np.tile([0.1, 0.001], talk), RATE // 2)
     level = np.concatenate([np.full(quiet * RATE, 0.001), bursts, np.full(quiet_after * RATE, 0.001)])
-    return write(path, mic=level, system=np.zeros_like(level))
-
-
-def write(path, **levels):
-    """Noise at the given loudness per sample, one WAV per channel."""
-    path.mkdir()
-    rng = np.random.default_rng(0)
-    for channel, level in levels.items():
-        pcm = (rng.normal(0, 1, len(level)) * level * 32767).clip(-32767, 32767).astype(np.int16)
-        with wave.open(str(path / f"{channel}.wav"), "wb") as w:
-            w.setnchannels(1), w.setsampwidth(2), w.setframerate(RATE)
-            w.writeframes(pcm.tobytes())
+    audio.write_samples(np.random.default_rng(0).normal(size=len(level)) * level, path / "mic.wav")
+    audio.write_samples(np.zeros_like(level), path / "system.wav")
     return path
 
 
 @pytest.mark.parametrize("speech_per_clip", [0, 5], ids=["quiet", "five-seconds-per-thirty"])
-def test_sparse_audio_keeps_listening_then_skips_without_import(tmp_path, monkeypatch, note, speech_per_clip):
-    monkeypatch.setattr(config, "QUEUE", tmp_path)
-    path = tmp_path / "20261210-120000.recording"
-    path.mkdir()
+def test_sparse_audio_keeps_listening_then_skips_without_import(path, monkeypatch, note, speech_per_clip):
     clip = np.full(30 * RATE, -0.001, dtype=np.float32)
     clip[:speech_per_clip * RATE] = -0.1
     if speech_per_clip:
@@ -98,9 +92,7 @@ def note(monkeypatch):
 
 @pytest.mark.parametrize(("opening", "second", "timestamp"), [(120, 270, "00:02:10"), (300, 450, "00:05:10")],
                          ids=["early-verdict", "full-window"])
-def test_live_note_keeps_both_languages_at_their_original_times(tmp_path, monkeypatch, note, opening, second, timestamp):
-    path = tmp_path / "20261210-120000.recording"
-    path.mkdir()
+def test_live_note_keeps_both_languages_at_their_original_times(path, monkeypatch, note, opening, second, timestamp):
     bursts = np.repeat(np.tile([0.1, 0.001], 150), RATE // 2)
     mic = np.zeros(opening * RATE)
     mic[:120 * RATE] = bursts[:120 * RATE]
@@ -144,9 +136,8 @@ def finalize(path):
 
 
 @pytest.mark.parametrize("talk", [600, 150], ids=["negative-close", "quiet-close"])
-def test_completed_live_scan_leaves_only_the_whole_recording_vote(tmp_path, monkeypatch, few_polls, talk):
-    monkeypatch.setattr(config, "QUEUE", tmp_path)
-    path = finalize(recording(tmp_path / "20261210-120000.recording", quiet=0, talk=talk, quiet_after=600 - talk))
+def test_completed_live_scan_leaves_only_the_whole_recording_vote(path, monkeypatch, few_polls, talk):
+    path = finalize(recording(path, quiet=0, talk=talk, quiet_after=600 - talk))
     clips = []
 
     def detect_language(clip):
@@ -161,10 +152,7 @@ def test_completed_live_scan_leaves_only_the_whole_recording_vote(tmp_path, monk
     assert not path.exists()
 
 
-def test_whole_recording_vote_combines_speech_over_five_minutes_apart(tmp_path, monkeypatch, note, few_polls):
-    monkeypatch.setattr(config, "QUEUE", tmp_path)
-    path = tmp_path / "20261210-120000.recording"
-    path.mkdir()
+def test_whole_recording_vote_combines_speech_over_five_minutes_apart(path, monkeypatch, note, few_polls):
     bursts = np.repeat(np.tile([-0.1, -0.001], 80), RATE // 2)
     mic = np.concatenate([bursts, np.zeros(440 * RATE), bursts])
     mic[int(10.25 * RATE)] = mic[int(530.25 * RATE)] = -0.9
@@ -177,10 +165,7 @@ def test_whole_recording_vote_combines_speech_over_five_minutes_apart(tmp_path, 
 
 @pytest.mark.parametrize("handoff", ["growing", "final", "stalled", "pending", "read-error", "asr-error"],
                          ids=["late-poll", "late-close", "batch-recovery", "pending-recovery", "header-read-failure", "asr-retry"])
-def test_overdue_window_finds_speech_the_whole_recording_misses(tmp_path, monkeypatch, note, few_polls, handoff):
-    monkeypatch.setattr(config, "QUEUE", tmp_path)
-    path = tmp_path / "20261210-120000.recording"
-    path.mkdir()
+def test_overdue_window_finds_speech_the_whole_recording_misses(path, monkeypatch, note, few_polls, handoff):
     other = np.repeat(np.tile([0.1, 0.1, 0.1, 0.001], 150), RATE // 4)
     et = np.repeat(np.tile([-0.1, -0.001], 150), RATE // 2)
     mic = np.concatenate([other, np.zeros(150 * RATE), et, other, other]).astype(np.float32)
@@ -245,9 +230,7 @@ def test_overdue_window_finds_speech_the_whole_recording_misses(tmp_path, monkey
     assert note == ["Microphone [00:00:10]: Hello", "Microphone [00:05:10]: Tere"]
 
 
-def test_early_quiet_poll_preserves_the_first_full_language_window(tmp_path, monkeypatch, note):
-    path = tmp_path / "20261210-120000.recording"
-    path.mkdir()
+def test_early_quiet_poll_preserves_the_first_full_language_window(path, monkeypatch, note):
     mic = np.zeros(750 * RATE, dtype=np.float32)
     mic[:106 * RATE] = np.repeat(np.tile([-0.1, -0.001], 106), RATE // 2)
     mic[290 * RATE:300 * RATE] = np.repeat(np.tile([-0.1] * 4 + [-0.001], 10), RATE // 5)
@@ -272,10 +255,7 @@ def test_early_quiet_poll_preserves_the_first_full_language_window(tmp_path, mon
 
 @pytest.mark.parametrize("silent", ["mic", "system"], ids=["silent-mic", "silent-system"])
 @pytest.mark.parametrize("process", [live.run, jobs.process], ids=["live", "batch"])
-def test_silent_partial_channel_does_not_outvote_two_of_four_clips(tmp_path, monkeypatch, note, few_polls, silent, process):
-    monkeypatch.setattr(config, "QUEUE", tmp_path)
-    path = tmp_path / "20261210-120000.recording"
-    path.mkdir()
+def test_silent_partial_channel_does_not_outvote_two_of_four_clips(path, monkeypatch, note, few_polls, silent, process):
     speech = np.zeros(450 * RATE, dtype=np.float32)
     speech[:120 * RATE] = np.repeat(np.tile([0.1, 0.1, 0.1, 0.001], 120), RATE // 4)
     speech[330 * RATE:] = np.repeat(np.tile([0.1, 0.001], 120), RATE // 2)
@@ -290,10 +270,7 @@ def test_silent_partial_channel_does_not_outvote_two_of_four_clips(tmp_path, mon
 
 @pytest.mark.parametrize("longer", ["mic", "system"], ids=["mic-tail", "system-tail"])
 @pytest.mark.parametrize("recover", [False, True], ids=["final-probe", "resume-live"])
-def test_final_note_includes_speech_after_the_other_channel_ends(tmp_path, monkeypatch, note, few_polls, longer, recover):
-    monkeypatch.setattr(config, "QUEUE", tmp_path)
-    path = tmp_path / "20261210-120000.recording"
-    path.mkdir()
+def test_final_note_includes_speech_after_the_other_channel_ends(path, monkeypatch, note, few_polls, longer, recover):
     short = np.repeat(np.tile([0.1, 0.001], 16), RATE // 2)[:15 * RATE + 1]
     short[int(2.25 * RATE)] = 0.9
     tail = np.repeat(np.tile([-0.1, -0.001], 150), RATE // 2)
@@ -324,8 +301,8 @@ def few_polls(monkeypatch):
     monkeypatch.setattr(live.time, "sleep", sleep)
 
 
-def test_a_rename_during_the_language_check_hands_the_job_over(tmp_path, monkeypatch, few_polls):
-    path = recording(tmp_path / "20261210-120000.recording", quiet=0, talk=150)
+def test_a_rename_during_the_language_check_hands_the_job_over(path, monkeypatch, few_polls):
+    recording(path, quiet=0, talk=150)
     jobs.write_json(path / "meta.json", {"id": "20261210-120000"})
 
     def identify(channels):
@@ -335,13 +312,11 @@ def test_a_rename_during_the_language_check_hands_the_job_over(tmp_path, monkeyp
 
     monkeypatch.setattr(asr, "identify", identify)
     assert live.run(path) == "pending"
-    assert jobs.read_json(tmp_path / "20261210-120000" / "state.json")["status"] == "pending"
+    assert jobs.read_json(path.with_suffix("") / "state.json")["status"] == "pending"
 
 
 @pytest.mark.parametrize("phase", ["language", "transcription"])
-def test_rename_between_channels_keeps_both_markers_at_their_original_times(tmp_path, monkeypatch, few_polls, note, phase):
-    path = tmp_path / "20261210-120000.recording"
-    path.mkdir()
+def test_rename_between_channels_keeps_both_markers_at_their_original_times(path, monkeypatch, few_polls, note, phase):
     mic = np.repeat(np.tile([0.1, 0.001], 150), RATE // 2)
     system = -mic
     mic[int(2.25 * RATE)] = 0.9
@@ -372,8 +347,8 @@ def test_rename_between_channels_keeps_both_markers_at_their_original_times(tmp_
     assert note == ["Microphone [00:00:02]: Hello", "System audio [00:00:11]: Tere"]
 
 
-def test_a_rename_while_closing_a_silent_recording_still_ends_it(tmp_path, monkeypatch, few_polls):
-    path = recording(tmp_path / "20261210-120000.recording", quiet=20, talk=0)
+def test_a_rename_while_closing_a_silent_recording_still_ends_it(path, monkeypatch, few_polls):
+    recording(path, quiet=20, talk=0)
     jobs.write_json(path / "state.json", {"status": "live", "committed": 20.0, "pending": []})
     jobs.write_json(path / "meta.json", {"id": "20261210-120000"})
 
@@ -383,7 +358,7 @@ def test_a_rename_while_closing_a_silent_recording_still_ends_it(tmp_path, monke
 
     monkeypatch.setattr(jobs, "send_lines", send_lines)
     assert live.run(path) == "skipped"
-    assert not (tmp_path / "20261210-120000").exists()
+    assert not path.with_suffix("").exists()
 
 
 def test_a_rename_just_before_closing_does_not_close_the_note_early(tmp_path, monkeypatch):
@@ -395,35 +370,37 @@ def test_a_rename_just_before_closing_does_not_close_the_note_early(tmp_path, mo
     assert not sent
 
 
-@pytest.mark.parametrize(("final", "success"), [(False, False), (True, False), (False, True)])
-def test_stalled_audio_releases_the_lock_after_slow_asr(tmp_path, monkeypatch, final, success):
-    path = recording(tmp_path / "20261210-120000.recording", quiet=0, talk=120)
-    job = finalize(path) if final else path
-    jobs.write_json(job / "state.json", {"status": "live"})
+@pytest.mark.parametrize("step", ["probe", "transcribe", "error", "final-error"])
+def test_stalled_audio_releases_the_lock_after_slow_asr(path, monkeypatch, step):
+    marked_audio(path, 600 if step == "probe" else 120, [])
+    job = finalize(path) if step == "final-error" else path
+    status = "listening" if step == "probe" else "live"
+    jobs.write_json(job / "state.json", {"status": status})
     elapsed = 0
 
-    def transcribe(clip, speaker, **kwargs):
+    def slow_step(*args, **kwargs):
         nonlocal elapsed
         if elapsed:
-            pytest.fail("retried transcription after 31 minutes without growth")
+            pytest.fail("started more work after 31 minutes without growth")
         elapsed += 1860
-        if success:
-            return [Segment(1, 2, "Tere", speaker)]
+        if step == "probe":
+            return asr.LanguageVerdict("other", [], "synthetic")
+        if step == "transcribe":
+            return [Segment(1, 2, "Tere", args[1])]
         raise RuntimeError("transcription failed")
 
-    monkeypatch.setattr(asr, "transcribe", transcribe)
+    monkeypatch.setattr(asr, "identify" if step == "probe" else "transcribe", slow_step)
     monkeypatch.setattr(live, "time", SimpleNamespace(monotonic=lambda: elapsed, sleep=lambda seconds: None))
-    assert live.run(job) == "live"
+    assert live.run(job) == status
     with jobs.job_lock(job, blocking=False):
         assert elapsed == 1860
-        if success:
+        if step == "transcribe":
             assert jobs.read_json(job / "state.json")["pending"] == ["Microphone [00:00:01]: Tere"]
 
 
 @pytest.mark.parametrize("status", ["listening", "live"])
-def test_unreadable_audio_releases_the_job_for_expiry(tmp_path, monkeypatch, status):
-    monkeypatch.setattr(config, "QUEUE", tmp_path)
-    job = finalize(recording(tmp_path / "20261210-120000.recording", quiet=1, talk=0))
+def test_unreadable_audio_releases_the_job_for_expiry(path, monkeypatch, status):
+    job = finalize(recording(path, quiet=1, talk=0))
     jobs.write_json(job / "state.json", {"status": status})
     monkeypatch.setattr(jobs, "_now", lambda: jobs.job_started(job) + timedelta(days=8))
     elapsed = 0
@@ -447,9 +424,7 @@ def test_unreadable_audio_releases_the_job_for_expiry(tmp_path, monkeypatch, sta
 
 @pytest.mark.parametrize("failure", [None, ConnectionError, granola.NeedsLogin, granola.NotSent],
                          ids=["confirmed", "lost-response", "needs-login", "not-sent"])
-def test_a_long_quiet_start_is_caught_up_without_waiting(tmp_path, monkeypatch, note, failure):
-    path = tmp_path / "20261210-120000.recording"
-    path.mkdir()
+def test_a_long_quiet_start_is_caught_up_without_waiting(path, monkeypatch, note, failure):
     bursts = np.repeat(np.tile([-0.1, -0.001], 240), RATE // 2)
     mic = np.concatenate([np.zeros(700 * RATE), bursts])
     for second in (710, 810, 861, 920):
@@ -506,9 +481,7 @@ def test_a_long_quiet_start_is_caught_up_without_waiting(tmp_path, monkeypatch, 
 
 
 @pytest.mark.parametrize("failure", ["lookup", "first", "later", "login"])
-def test_delivery_recovers_while_audio_keeps_growing(tmp_path, monkeypatch, note, failure):
-    path = tmp_path / "20261210-120000.recording"
-    path.mkdir()
+def test_delivery_recovers_while_audio_keeps_growing(path, monkeypatch, note, failure):
     block = np.repeat(np.tile([-0.1, -0.001], 60), RATE // 2)
     block[int(5.25 * RATE)] = block[int(35.25 * RATE)] = -0.9
     audio.write_samples(np.tile(block, 2), path / "mic.wav")
@@ -565,9 +538,7 @@ def test_delivery_recovers_while_audio_keeps_growing(tmp_path, monkeypatch, note
     assert note == [f"Microphone [00:{minute:02d}:{second}]: Tere" for minute in range(16) for second in ("05", "35")]
 
 
-def marked_audio(tmp_path, duration, markers):
-    path = tmp_path / "20261210-120000.recording"
-    path.mkdir()
+def marked_audio(path, duration, markers):
     mic = np.repeat(np.tile([-0.1, -0.001], duration), RATE // 2)
     for second in markers:
         mic[int((second + 0.25) * RATE)] = -0.9
@@ -576,11 +547,10 @@ def marked_audio(tmp_path, duration, markers):
 
 
 @pytest.mark.parametrize("mode", ["growing", "final", "recovered"])
-def test_slow_catch_up_confirms_at_ten_minutes_and_closes_only_the_last_part(tmp_path, monkeypatch, note, mode):
-    monkeypatch.setattr(config, "QUEUE", tmp_path)
+def test_slow_catch_up_confirms_at_ten_minutes_and_closes_only_the_last_part(path, monkeypatch, note, mode):
     duration = 240 if mode == "growing" else 960
     markers = [10, 20, 150, 220] if mode == "growing" else [10, 20, 150, 220, 640, 940]
-    path = marked_audio(tmp_path, duration, markers)
+    marked_audio(path, duration, markers)
     jobs.write_json(path / "state.json", {"status": "live", "committed": 0.0, "pending": []})
     job = path if mode == "growing" else finalize(path)
     now = jobs._now()
@@ -626,10 +596,9 @@ def test_slow_catch_up_confirms_at_ten_minutes_and_closes_only_the_last_part(tmp
 
 
 @pytest.mark.parametrize("drain", [False, True], ids=["process", "drain"])
-@pytest.mark.parametrize("failure", ["first", "later", "login", "lookup", "lost-response"])
-def test_batch_catch_up_commits_remaining_audio_before_backoff(tmp_path, monkeypatch, note, drain, failure):
-    monkeypatch.setattr(config, "QUEUE", tmp_path)
-    job = finalize(marked_audio(tmp_path, 650, [10, 20, 310, 640]))
+@pytest.mark.parametrize("failure", ["first", "later", "login", "lookup", "lost-response", "interrupt", "asr-error"])
+def test_batch_catch_up_commits_remaining_audio_before_backoff(path, monkeypatch, note, drain, failure):
+    job = finalize(marked_audio(path, 650, [10, 20, 310, 640]))
     started = jobs.job_started(job)
     elapsed = 600
     state = {"status": "live", "committed": 0.0, "pending": [], "title": "Test"}
@@ -645,44 +614,50 @@ def test_batch_catch_up_commits_remaining_audio_before_backoff(tmp_path, monkeyp
     def slow_transcription(*args, **kwargs):
         nonlocal elapsed
         elapsed += 300 if failure == "lost-response" else 60
+        if failed and failure in ("interrupt", "asr-error"):
+            monkeypatch.setattr(asr, "transcribe", transcribe)
+            if failure == "interrupt":
+                raise KeyboardInterrupt
+            raise RuntimeError("ASR unavailable")
         return transcribe(*args, **kwargs)
 
     def fail_once(*args):
+        if failure == "later" and not note:
+            return import_part(*args)
         failed.append(elapsed)
         if failure == "login":
             raise granola.NeedsLogin("sign in")
-        if failure == "lost-response":
+        if failure in ("lost-response", "asr-error"):
             raise ConnectionError("lost first response")
         raise granola.NotSent("offline")
 
-    def upload(args):
-        if failure == "later" and not note:
-            return import_part(args)
-        return fail_once(args)
+    def process():
+        return jobs.drain()[job.name] if drain else jobs.process(job)
 
     monkeypatch.setattr(live, "time", SimpleNamespace(monotonic=lambda: elapsed))
     monkeypatch.setattr(jobs, "_now", lambda: started + timedelta(seconds=elapsed))
     monkeypatch.setattr(asr, "transcribe", slow_transcription)
     monkeypatch.setattr(granola, "find_imports", lambda *args: [])
     with monkeypatch.context() as patch:
-        if failure == "lookup":
-            patch.setattr(granola, "find_imports", fail_once)
+        patch.setattr(granola, "find_imports" if failure == "lookup" else "import_part", fail_once)
+        if failure == "interrupt":
+            with pytest.raises(KeyboardInterrupt):
+                process()
+            assert process() == "waiting"
         else:
-            patch.setattr(granola, "import_part", upload)
-        status = jobs.drain()[job.name] if drain else jobs.process(job)
-    assert status == ("needs-login" if failure == "login" else "failed")
+            assert process() == ("needs-login" if failure == "login" else "failed")
     assert len(failed) == 1
     saved = jobs.read_json(job / "state.json")
-    assert saved["committed"] == 650
     expected = [f"Microphone [{stamp}]: Tere" for stamp in ("00:00:10", "00:00:20", "00:05:10", "00:10:40")]
-    assert note + saved["pending"] == expected
+    if failure in ("interrupt", "asr-error"):
+        assert saved["attempts"] == 1 and saved["pending"] == expected[:2]
+    else:
+        assert saved["committed"] == 650 and note + saved["pending"] == expected
     if failure == "lost-response":
         assert elapsed == failed[0] + 600
         assert saved["attempts"] == 2 and saved["unconfirmed"]
         assert saved["last_error"] == "ConnectionError: lost first response"
-        elapsed = failed[0] + 1200 - 1
-    else:
-        elapsed += (1800 if failure == "login" else 600) - 1
+    elapsed = failed[0] + {"login": 1800, "lost-response": 1200}.get(failure, 600) - 1
     assert jobs.process(job) == "waiting"
     elapsed += 1
     assert jobs.process(job) == "imported"
@@ -690,9 +665,8 @@ def test_batch_catch_up_commits_remaining_audio_before_backoff(tmp_path, monkeyp
 
 
 @pytest.mark.parametrize("process", [live.run, jobs.process], ids=["live-close", "batch-recovery"])
-def test_final_audio_is_committed_while_first_part_awaits_confirmation(tmp_path, monkeypatch, note, process):
-    monkeypatch.setattr(config, "QUEUE", tmp_path)
-    job = finalize(marked_audio(tmp_path, 650, [640]))
+def test_final_audio_is_committed_while_first_part_awaits_confirmation(path, monkeypatch, note, process):
+    job = finalize(marked_audio(path, 650, [640]))
     now = jobs._now()
     monkeypatch.setattr(jobs, "_now", lambda: now)
     first = "Microphone [00:00:01]: Tere"
