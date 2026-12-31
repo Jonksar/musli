@@ -21,12 +21,15 @@ def rate_harness(tmp_path_factory):
     return executable
 
 
-@pytest.mark.parametrize("fault", ["nominal", "initial", "down", "up", "registration", "stop"])
-def test_aggregate_rate_preserves_tone_and_timing(rate_harness, tmp_path, fault):
+@pytest.mark.parametrize(("fault", "seconds"), [
+    ("nominal", 3), ("initial", 2), ("down", 3), ("up", 3), ("registration", 3), ("stop", 2),
+    ("initial-untimed", 2), ("down-untimed", 3), ("up-untimed", 3), ("stop-untimed", 2),
+    ("return", 3), ("registration-return", 3), ("registration-untimed", 2), ("stop-fallback-untimed", 2),
+])
+def test_aggregate_rate_preserves_tone_and_timing(rate_harness, tmp_path, fault, seconds):
     wav = tmp_path / "tone.wav"
     subprocess.run([rate_harness, fault, wav], check=True, timeout=15)
     samples = audio.load(wav)
-    seconds = 2 if fault in ("initial", "stop") else 3
     assert len(samples) / 16000 == pytest.approx(seconds, abs=0.008)
     for second in range(seconds):
         onsets = []

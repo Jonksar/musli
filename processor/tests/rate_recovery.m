@@ -108,7 +108,9 @@ int main(int argc, const char **argv) {
     @autoreleasepool {
         assert(argc == 3);
         NSURL *url = [NSURL fileURLWithPath:@(argv[2])];
-        WavWriter *writer = [[WavWriter alloc] initWithURL:url origin:[NSDate dateWithTimeIntervalSinceNow:30] error:NULL];
+        NSString *fault = @(argv[1]);
+        NSDate *origin = [fault isEqual:@"initial-untimed"] ? [NSDate date] : [NSDate dateWithTimeIntervalSinceNow:30];
+        WavWriter *writer = [[WavWriter alloc] initWithURL:url origin:origin error:NULL];
         assert(writer);
         SyntheticCapture *capture = [[SyntheticCapture alloc] initWithWriter:writer];
         nominal = 48000;
@@ -118,34 +120,47 @@ int main(int argc, const char **argv) {
         [capture stop];
         assert(!rateChanged && !outputChanged);
 
-        BOOL initial = !strcmp(argv[1], "initial"), up = !strcmp(argv[1], "up");
-        nominalOnly = !strcmp(argv[1], "nominal");
+        BOOL initial = [fault hasPrefix:@"initial"], up = [fault hasPrefix:@"up"];
+        BOOL stop = [fault hasPrefix:@"stop"], returning = [fault hasSuffix:@"return"];
+        BOOL fallback = [fault isEqual:@"stop-fallback-untimed"];
+        nominalOnly = [fault isEqual:@"nominal"] || [fault hasSuffix:@"untimed"];
         failRead = initial;
-        failRegistration = !strcmp(argv[1], "registration");
+        failRegistration = [fault hasPrefix:@"registration"];
         nominal = initial || up ? 24000 : 48000;
         [capture prepare];
         assert(reads == 2 && !failRead);
-        UInt32 first = initial ? 0 : nominal;
-        if (first) emitTone(inputBlock, first, 0, 0);
-        nominal = up ? 48000 : 24000;
+        int second = 0;
+        UInt32 frame = 0;
+        if (!initial) {
+            emitTone(inputBlock, nominal, second++, frame);
+            frame += nominal;
+        }
+        nominal = up || fallback ? 48000 : 24000;
         if (!initial && !failRegistration) {
-            failRead = !nominalOnly;
+            failRead = ![fault isEqual:@"nominal"];
             rateChanged(0, NULL);
             assert(!failRead);
         }
-        emitTone(inputBlock, nominal, !initial, first);
+        if (!(failRegistration && nominalOnly)) {
+            emitTone(inputBlock, nominal, second++, frame);
+            frame += nominal;
+        }
+        if (returning) {
+            nominal = 48000;
+            nominalOnly = YES;
+        }
         unsigned before = reads;
         staleRate(0, NULL);
         staleOutput(0, NULL);
         emitTone(staleInput, 48000, 0, 0);
         assert(reads == before);
-        if (strcmp(argv[1], "stop")) {
+        if (!stop) {
             NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:5];
             while (reads == before && deadline.timeIntervalSinceNow > 0)
                 [[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.02]];
             assert(reads > before);
-            emitTone(inputBlock, nominal, 2 - initial, first + nominal);
-        }
+            emitTone(inputBlock, nominal, second, frame);
+        } else failRead = fallback || !nominalOnly;
         [capture stop];
         [writer close];
     }
