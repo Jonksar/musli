@@ -162,19 +162,18 @@ static AVAudioPCMBuffer *CopyBuffer(AVAudioPCMBuffer *b) {
     return out;
 }
 
-static Float64 InputRate(AVAudioPCMBuffer *buffer, AudioTimeStamp start, AudioTimeStamp next) {
+static Float64 InputRate(AVAudioPCMBuffer *buffer, AudioTimeStamp start, AudioTimeStamp next, Float64 fallback) {
     Float64 nominal = buffer.format.sampleRate;
-    UInt32 valid = start.mFlags & next.mFlags;
-    if (!(valid & kAudioTimeStampHostTimeValid) || !start.mHostTime || next.mHostTime <= start.mHostTime)
-        return nominal;
-    if ((valid & kAudioTimeStampSampleTimeValid) && next.mSampleTime - start.mSampleTime != buffer.frameLength)
-        return nominal;
+    UInt32 required = kAudioTimeStampHostTimeValid | kAudioTimeStampSampleTimeValid;
+    if ((start.mFlags & next.mFlags & required) != required || !start.mHostTime || next.mHostTime <= start.mHostTime ||
+        !isfinite(start.mSampleTime) || !isfinite(next.mSampleTime) || next.mSampleTime - start.mSampleTime != buffer.frameLength)
+        return fallback;
     double measured = buffer.frameLength / [AVAudioTime secondsForHostTime:next.mHostTime - start.mHostTime];
     if (fabs(measured - nominal) < nominal * 0.005) return nominal;
     static const Float64 rates[] = {8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000, 88200, 96000, 176400, 192000};
     for (size_t i = 0; i < sizeof(rates) / sizeof(*rates); i++)
         if (fabs(measured - rates[i]) < rates[i] * 0.005) return rates[i];
-    return nominal;
+    return fallback;
 }
 
 - (void)writePending {
@@ -203,7 +202,7 @@ static Float64 InputRate(AVAudioPCMBuffer *buffer, AudioTimeStamp start, AudioTi
     dispatch_async(_queue, ^{
         Float64 rate = copy.format.sampleRate;
         if (self->_pending) {
-            self->_pendingRate = InputRate(self->_pending, self->_pendingTime, time);
+            self->_pendingRate = InputRate(self->_pending, self->_pendingTime, time, self->_pendingRate);
             if (self->_pending.format.sampleRate == rate) rate = self->_pendingRate;
             [self writePending];
         }

@@ -13,10 +13,8 @@ static AudioDeviceIOBlock inputBlock;
 
 static OSStatus readProperty(AudioObjectID device, const AudioObjectPropertyAddress *address,
                              UInt32 n, const void *qualifier, UInt32 *size, void *value) {
-    assert(address->mSelector == kAudioDevicePropertyNominalSampleRate);
-    assert(device == Aggregate);
-    assert([NSThread isMainThread]);
-    assert(*size == sizeof(nominal));
+    assert(device == Aggregate && address->mSelector == kAudioDevicePropertyNominalSampleRate);
+    assert([NSThread isMainThread] && *size == sizeof(nominal));
     reads++;
     if (failRead) {
         failRead = NO;
@@ -42,8 +40,7 @@ static OSStatus addListener(AudioObjectID device, const AudioObjectPropertyAddre
 static OSStatus removeListener(AudioObjectID device, const AudioObjectPropertyAddress *address,
                                dispatch_queue_t queue, AudioObjectPropertyListenerBlock listener) {
     if (address->mSelector == kAudioDevicePropertyNominalSampleRate) {
-        assert(device == Aggregate);
-        assert(listener == rateChanged);
+        assert(device == Aggregate && listener == rateChanged);
         rateChanged = nil;
     } else {
         assert(listener == outputChanged);
@@ -83,7 +80,7 @@ static OSStatus createInput(AudioDeviceIOProcID *proc, AudioObjectID device, dis
 }
 @end
 
-static void emitTone(AudioDeviceIOBlock input, UInt32 rate, int second, UInt32 frame, BOOL gaps) {
+static void emitTone(AudioDeviceIOBlock input, UInt32 rate, int second, UInt32 frame) {
     AVAudioFormat *format = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:rate channels:1];
     UInt32 frames = rate / 50;
     AVAudioPCMBuffer *pcm = [[AVAudioPCMBuffer alloc] initWithPCMFormat:format frameCapacity:frames];
@@ -98,14 +95,10 @@ static void emitTone(AudioDeviceIOBlock input, UInt32 rate, int second, UInt32 f
             }
             AudioTimeStamp time = { .mFlags = kAudioTimeStampSampleTimeValid | kAudioTimeStampHostTimeValid,
                 .mSampleTime = frame + n * frames, .mHostTime = [AVAudioTime hostTimeForSeconds:1 + second + n * 0.02] };
-            if (gaps && n == 3) {
-                time.mFlags = 0;
-                time.mHostTime += [AVAudioTime hostTimeForSeconds:0.02];
-            }
-            if (gaps && n == 20) {
-                time.mSampleTime += frames;
-                time.mHostTime += [AVAudioTime hostTimeForSeconds:0.02];
-            }
+            if (n == 3 || n == 49) time.mFlags = 0;
+            if (n == 12) time.mFlags = kAudioTimeStampHostTimeValid;
+            if (n == 20) time.mSampleTime += frames;
+            if (n == 12 || n == 20) time.mHostTime += [AVAudioTime hostTimeForSeconds:0.02];
             input(&now, pcm.audioBufferList, &time, pcm.mutableAudioBufferList, &now);
         }
     });
@@ -132,25 +125,25 @@ int main(int argc, const char **argv) {
         [capture prepare];
         assert(reads == 2 && !failRead);
         UInt32 first = initial ? 0 : nominal;
-        if (first) emitTone(inputBlock, first, 0, 0, NO);
+        if (first) emitTone(inputBlock, first, 0, 0);
         nominal = up ? 48000 : 24000;
         if (!initial && !failRegistration) {
             failRead = YES;
             rateChanged(0, NULL);
             assert(!failRead);
         }
-        emitTone(inputBlock, nominal, !initial, first, NO);
+        emitTone(inputBlock, nominal, !initial, first);
         unsigned before = reads;
         staleRate(0, NULL);
         staleOutput(0, NULL);
-        emitTone(staleInput, 48000, 0, 0, NO);
+        emitTone(staleInput, 48000, 0, 0);
         assert(reads == before);
         if (strcmp(argv[1], "stop")) {
             NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:5];
             while (reads == before && deadline.timeIntervalSinceNow > 0)
                 [[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.02]];
             assert(reads > before);
-            emitTone(inputBlock, nominal, 2 - initial, first + nominal, YES);
+            emitTone(inputBlock, nominal, 2 - initial, first + nominal);
         }
         [capture stop];
         [writer close];

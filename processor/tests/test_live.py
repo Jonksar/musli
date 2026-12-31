@@ -395,25 +395,29 @@ def test_a_rename_just_before_closing_does_not_close_the_note_early(tmp_path, mo
     assert not sent
 
 
-@pytest.mark.parametrize("final", [False, True])
-def test_stalled_audio_releases_the_lock_before_retrying_slow_asr(tmp_path, monkeypatch, final):
-    path = recording(tmp_path / "20261210-120000.recording", quiet=0, talk=40)
+@pytest.mark.parametrize(("final", "success"), [(False, False), (True, False), (False, True)])
+def test_stalled_audio_releases_the_lock_after_slow_asr(tmp_path, monkeypatch, final, success):
+    path = recording(tmp_path / "20261210-120000.recording", quiet=0, talk=120)
     job = finalize(path) if final else path
     jobs.write_json(job / "state.json", {"status": "live"})
     elapsed = 0
 
-    def fail(*args, **kwargs):
+    def transcribe(clip, speaker, **kwargs):
         nonlocal elapsed
         if elapsed:
             pytest.fail("retried transcription after 31 minutes without growth")
         elapsed += 1860
+        if success:
+            return [Segment(1, 2, "Tere", speaker)]
         raise RuntimeError("transcription failed")
 
-    monkeypatch.setattr(asr, "transcribe", fail)
+    monkeypatch.setattr(asr, "transcribe", transcribe)
     monkeypatch.setattr(live, "time", SimpleNamespace(monotonic=lambda: elapsed, sleep=lambda seconds: None))
     assert live.run(job) == "live"
     with jobs.job_lock(job, blocking=False):
         assert elapsed == 1860
+        if success:
+            assert jobs.read_json(job / "state.json")["pending"] == ["Microphone [00:00:01]: Tere"]
 
 
 @pytest.mark.parametrize("status", ["listening", "live"])
@@ -561,19 +565,22 @@ def test_delivery_recovers_while_audio_keeps_growing(tmp_path, monkeypatch, note
     assert note == [f"Microphone [00:{minute:02d}:{second}]: Tere" for minute in range(16) for second in ("05", "35")]
 
 
-@pytest.mark.parametrize("mode", ["growing", "final", "recovered"])
-def test_slow_catch_up_confirms_at_ten_minutes_and_closes_only_the_last_part(tmp_path, monkeypatch, note, mode):
-    monkeypatch.setattr(config, "QUEUE", tmp_path)
+def marked_audio(tmp_path, duration, markers):
     path = tmp_path / "20261210-120000.recording"
     path.mkdir()
-    duration = 240 if mode == "growing" else 960
     mic = np.repeat(np.tile([-0.1, -0.001], duration), RATE // 2)
-    markers = [10, 20, 150, 220]
-    if mode != "growing":
-        markers.extend([640, 940])
     for second in markers:
         mic[int((second + 0.25) * RATE)] = -0.9
     audio.write_samples(mic, path / "mic.wav")
+    return path
+
+
+@pytest.mark.parametrize("mode", ["growing", "final", "recovered"])
+def test_slow_catch_up_confirms_at_ten_minutes_and_closes_only_the_last_part(tmp_path, monkeypatch, note, mode):
+    monkeypatch.setattr(config, "QUEUE", tmp_path)
+    duration = 240 if mode == "growing" else 960
+    markers = [10, 20, 150, 220] if mode == "growing" else [10, 20, 150, 220, 640, 940]
+    path = marked_audio(tmp_path, duration, markers)
     jobs.write_json(path / "state.json", {"status": "live", "committed": 0.0, "pending": []})
     job = path if mode == "growing" else finalize(path)
     now = jobs._now()
@@ -622,13 +629,7 @@ def test_slow_catch_up_confirms_at_ten_minutes_and_closes_only_the_last_part(tmp
 @pytest.mark.parametrize("failure", ["first", "later", "login", "lookup", "lost-response"])
 def test_batch_catch_up_commits_remaining_audio_before_backoff(tmp_path, monkeypatch, note, drain, failure):
     monkeypatch.setattr(config, "QUEUE", tmp_path)
-    path = tmp_path / "20261210-120000.recording"
-    path.mkdir()
-    mic = np.repeat(np.tile([-0.1, -0.001], 650), RATE // 2)
-    for second in (10, 20, 310, 640):
-        mic[int((second + 0.25) * RATE)] = -0.9
-    audio.write_samples(mic, path / "mic.wav")
-    job = finalize(path)
+    job = finalize(marked_audio(tmp_path, 650, [10, 20, 310, 640]))
     started = jobs.job_started(job)
     elapsed = 600
     state = {"status": "live", "committed": 0.0, "pending": [], "title": "Test"}
@@ -643,7 +644,7 @@ def test_batch_catch_up_commits_remaining_audio_before_backoff(tmp_path, monkeyp
 
     def slow_transcription(*args, **kwargs):
         nonlocal elapsed
-        elapsed += 60
+        elapsed += 300 if failure == "lost-response" else 60
         return transcribe(*args, **kwargs)
 
     def fail_once(*args):
@@ -676,9 +677,12 @@ def test_batch_catch_up_commits_remaining_audio_before_backoff(tmp_path, monkeyp
     expected = [f"Microphone [{stamp}]: Tere" for stamp in ("00:00:10", "00:00:20", "00:05:10", "00:10:40")]
     assert note + saved["pending"] == expected
     if failure == "lost-response":
+        assert elapsed == failed[0] + 600
         assert saved["attempts"] == 2 and saved["unconfirmed"]
         assert saved["last_error"] == "ConnectionError: lost first response"
-    elapsed += {"login": 1800, "lost-response": 1200}.get(failure, 600) - 1
+        elapsed = failed[0] + 1200 - 1
+    else:
+        elapsed += (1800 if failure == "login" else 600) - 1
     assert jobs.process(job) == "waiting"
     elapsed += 1
     assert jobs.process(job) == "imported"
@@ -688,12 +692,7 @@ def test_batch_catch_up_commits_remaining_audio_before_backoff(tmp_path, monkeyp
 @pytest.mark.parametrize("process", [live.run, jobs.process], ids=["live-close", "batch-recovery"])
 def test_final_audio_is_committed_while_first_part_awaits_confirmation(tmp_path, monkeypatch, note, process):
     monkeypatch.setattr(config, "QUEUE", tmp_path)
-    path = tmp_path / "20261210-120000.recording"
-    path.mkdir()
-    mic = np.repeat(np.tile([-0.1, -0.001], 650), RATE // 2)
-    mic[int(640.25 * RATE)] = -0.9
-    audio.write_samples(mic, path / "mic.wav")
-    job = finalize(path)
+    job = finalize(marked_audio(tmp_path, 650, [640]))
     now = jobs._now()
     monkeypatch.setattr(jobs, "_now", lambda: now)
     first = "Microphone [00:00:01]: Tere"

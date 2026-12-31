@@ -324,6 +324,19 @@ def process(job: Path, force: bool = False) -> str:
                 return "done-live"
 
 
+def retry_due(state: dict) -> bool:
+    return not state.get("next_attempt") or datetime.fromisoformat(state["next_attempt"]) <= _now()
+
+
+def record_failure(job: Path, state: dict, exc: Exception) -> None:
+    attempts = state.get("attempts", 0) + 1
+    state["attempts"] = attempts
+    state["last_error"] = f"{type(exc).__name__}: {str(exc)[:300]}"
+    state["next_attempt"] = (_now() + min(timedelta(minutes=5 * 2**attempts), timedelta(hours=6))).isoformat()
+    write_json(job / "state.json", state)
+    log.exception("%s: attempt %d failed", job.name, attempts)
+
+
 def _process(job: Path, force: bool) -> str:
     from . import live
 
@@ -334,7 +347,7 @@ def _process(job: Path, force: bool) -> str:
         state["status"] = "pending"
     if meta.get("ended_at"):
         state["ended_at"] = local_iso(meta["ended_at"])
-    if not force and state.get("next_attempt") and datetime.fromisoformat(state["next_attempt"]) > _now():
+    if not force and not retry_due(state):
         return "waiting"
     try:
         if state["status"] == "pending":
@@ -342,7 +355,8 @@ def _process(job: Path, force: bool) -> str:
             write_json(job / "state.json", state)
             _delete_audio(job)  # audio is not needed once transcribed or skipped
         if state["status"] == "live":  # live processor stopped early: finish the remainder now
-            live.finish(job, state)
+            if not live.finish(job, state):
+                return "failed"
         if state["status"] == "transcribed":
             send_lines(job, state, final=True)
     except granola.NeedsLogin:
@@ -358,12 +372,7 @@ def _process(job: Path, force: bool) -> str:
     except TooSoonToAsk:
         return "waiting"
     except Exception as exc:
-        attempts = state.get("attempts", 0) + 1
-        state["attempts"] = attempts
-        state["last_error"] = f"{type(exc).__name__}: {str(exc)[:300]}"
-        state["next_attempt"] = (_now() + min(timedelta(minutes=5 * 2**attempts), timedelta(hours=6))).isoformat()
-        write_json(job / "state.json", state)
-        log.exception("%s: attempt %d failed", job.name, attempts)
+        record_failure(job, state, exc)
         return "failed"
     if state["status"] in ("imported", "skipped"):
         shutil.rmtree(job, ignore_errors=True)
