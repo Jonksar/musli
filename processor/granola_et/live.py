@@ -1,10 +1,8 @@
 """Live mode: transcribe a recording while it is still being made and stream it into Granola.
 
 The capture app starts `granola-et live <queue>/<id>.recording` when Granola starts recording.
-Once about a minute of speech is in, the language is checked. Full five-minute windows end at
-300 seconds and every 150 seconds thereafter. If Estonian,
-the growing WAVs are transcribed in 15-60 s pieces cut at pauses, and each piece is sent as a part
-of one Granola note.
+After a minute of speech, check for Estonian in overlapping five-minute windows. If detected,
+the growing WAVs are transcribed in 15-60 s pieces cut at pauses and sent as parts of one note.
 When the capture app finalizes the session (writes meta.json and renames the folder), the rest is
 transcribed and the last part closes the note. If this process stops early, `granola-et process`
 finishes the job from the saved state.
@@ -195,6 +193,8 @@ def advance(job: Path, state: dict, *, stalled: Callable[[float], bool] | None =
             try:
                 jobs.send_lines(job, state, final=final and not ready())
             except Exception as exc:
+                if isinstance(exc, granola.NeedsLogin):
+                    notify_login(job, state)
                 send_error = exc
                 next_poll = time.monotonic() + POLL
             else:
@@ -207,9 +207,7 @@ def advance(job: Path, state: dict, *, stalled: Callable[[float], bool] | None =
             if send_error is not None:
                 raise send_error
             return True
-        if isinstance(send_error, granola.NeedsLogin):
-            notify_login(job, state)
-        elif isinstance(send_error, jobs.TooSoonToAsk):
+        if isinstance(send_error, jobs.TooSoonToAsk):
             send_error = None
         elif send_error is not None and state.get("unconfirmed") and state["unconfirmed"] is not previous_attempt:
             log.error("%s: first part not confirmed", job.name, exc_info=send_error)

@@ -37,15 +37,10 @@ import pytest
 from granola_et import cli, config, granola, jobs
 
 granola.login = lambda: None
-flock = fcntl.flock
-
-target = os.environ["WAIT_FOR"]
+flock, target = fcntl.flock, os.environ["WAIT_FOR"]
 def announce_wait(fh, operation):
-    if fh.name == str(config.QUEUE / target):
-        if operation == fcntl.LOCK_EX:
-            print(target, file=sys.stderr, flush=True)
-        elif operation & fcntl.LOCK_NB and os.environ["UNLINK_LOCK"]:
-            os.unlink(fh.name)
+    if operation == fcntl.LOCK_EX and target == ("busy" if isinstance(fh, int) else ".lock"):
+        print(target, file=sys.stderr, flush=True)
     return flock(fh, operation)
 
 def process(job, force):
@@ -66,12 +61,12 @@ def batch_cli(tmp_path, monkeypatch):
     queue = tmp_path / "queue"
     monkeypatch.setattr(config, "QUEUE", queue)
     busy, ready = queue / "busy", queue / "ready"
-    busy.mkdir(parents=True)
-    ready.mkdir()
-    env = {"HOME": str(tmp_path), "GRANOLA_ET_HOME": str(tmp_path)}
+    for folder in (busy, ready):
+        folder.mkdir(parents=True)
+        (folder / ".job.lock").touch()
     with ExitStack() as children:
-        def start(*args, wait_for="", unlink_lock=False):
-            env.update(WAIT_FOR=wait_for, UNLINK_LOCK="1" if unlink_lock else "")
+        def start(*args, wait_for=""):
+            env = {"HOME": str(tmp_path), "GRANOLA_ET_HOME": str(tmp_path), "WAIT_FOR": wait_for}
             child = children.enter_context(subprocess.Popen([sys.executable, "-c", BATCH_SCRIPT, *args],
                 env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True))
             children.callback(child.kill)
@@ -90,32 +85,39 @@ def cli_output(child):
 
 
 @pytest.mark.parametrize("command", ["drain", "login"], ids=["drain", "login"])
-@pytest.mark.parametrize("expired", [False, True], ids=["fresh", "expired"])
+@pytest.mark.parametrize("expired", [False, True, "unlinked"], ids=["fresh", "expired", "expired-unlinked"])
 def test_drain_skips_busy_jobs_even_if_expired(batch_cli, command, expired):
     busy, ready, start = batch_cli
     if expired:
         (busy / "meta.json").write_text('{"started_at": "2000-01-01T00:00:00+00:00"}')
 
     with jobs.job_lock(busy):
-        output = cli_output(start(command))
+        if expired == "unlinked":
+            (busy / ".job.lock").unlink()
+        assert cli_output(start(command)) == {"ready": "processed"}
         assert busy.is_dir()
-    assert output == {"ready": "processed"}
 
 
 @pytest.mark.parametrize("outcome", ["removed", "pending", "lock unlinked"])
 def test_explicit_process_waits_for_live_without_blocking_another_job(batch_cli, outcome):
     busy, ready, start = batch_cli
-    pending, unlinked = outcome == "pending", outcome == "lock unlinked"
+    pending, late = outcome == "pending", None
     with jobs.job_lock(busy):
-        waiting = start("process", busy, wait_for="busy/.job.lock", unlink_lock=unlinked)
-        if unlinked:
-            assert not (busy / ".job.lock").exists()
-        assert cli_output(start("process", ready)) == "processed"
+        waiting = start("process", busy, wait_for="busy")
+        if outcome == "lock unlinked":
+            (busy / ".job.lock").unlink()
+            late = start("process", busy, wait_for="busy")
+            assert cli_output(start("drain")) == {"ready": "processed"}
+            assert not (busy / ".job.lock").exists() and late.poll() is None
+        else:
+            assert cli_output(start("process", ready)) == "processed"
         assert waiting.poll() is None
         if pending:
             jobs.write_json(busy / "state.json", {"status": "pending"})
         else:
             shutil.rmtree(busy)
+    if late:
+        assert cli_output(late) == "done-live"
     assert cli_output(waiting) == ("processed" if pending else "done-live")
     assert (busy / "processed").exists() == busy.exists() == pending
 
@@ -125,6 +127,7 @@ def test_queue_first_worker_can_finish_both_jobs_during_an_update(batch_cli, com
     busy, ready, start = batch_cli
     growing = ready.with_name("recovered.recording")
     growing.mkdir()
+    (growing / ".job.lock").touch()
     args = [command, ready] if command == "process" else [command]
     with jobs.queue_lock():
         with jobs.job_lock(busy):

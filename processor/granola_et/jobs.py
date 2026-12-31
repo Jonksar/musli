@@ -12,7 +12,7 @@ import logging
 import os
 import shutil
 import subprocess
-from contextlib import ExitStack, contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -288,53 +288,46 @@ def _send_parts(job: Path, state: dict, final: bool) -> None:
         log.info("%s: imported (%s) in %d part(s) %s", job.name, state.get("outcome"), state["parts_sent"], state.get("note_url"))
 
 
-def _lock_file(lock, blocking: bool) -> None:
-    fcntl.flock(lock, fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB)
-    if not os.path.samefile(lock.fileno(), lock.name):
-        raise FileNotFoundError(lock.name)
-
-
 @contextmanager
-def job_lock(job: Path, *, blocking: bool = True):
-    path = job / ".job.lock"
-    with path.open("r+" if path.exists() else "a") as lock:
-        _lock_file(lock, blocking)
-        yield
-
-
-@contextmanager
-def _batch_job_lock(job: Path, *, wait: bool = False):
-    path = job / ".job.lock"
-    with ExitStack() as files:
-        lock = None
+def job_lock(job: Path, *, blocking: bool = True, batch: bool = False):
+    with ExitStack() as files, ExitStack() as held:
+        descriptors = {}
         while True:
-            with queue_lock() if wait else nullcontext():
+            if batch and blocking:
+                held.enter_context(queue_lock())
+            for path in (job, job / ".job.lock"):
+                if path not in descriptors:
+                    if batch and path != job and not path.exists():
+                        continue
+                    flags = os.O_DIRECTORY if path == job else 0 if batch else os.O_CREAT
+                    descriptors[path] = os.open(path, os.O_RDONLY | flags, 0o600)
+                    files.callback(os.close, descriptors[path])
+                fd = descriptors[path]
                 try:
-                    if lock is None:
-                        exists = path.exists()
-                        if not wait and not exists and expire(job):
-                            break
-                        lock = files.enter_context(path.open("r+" if exists else "a"))
-                    _lock_file(lock, False)
-                    if not wait and exists and expire(job):
-                        break
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 except BlockingIOError:
-                    if not wait:
-                        break
-                except FileNotFoundError:
+                    if not blocking:
+                        raise
+                    held.close()
+                    fcntl.flock(fd, fcntl.LOCK_EX)
+                    fcntl.flock(fd, fcntl.LOCK_UN)
                     break
-                else:
-                    yield True
-                    return
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            fcntl.flock(lock, fcntl.LOCK_UN)
-        yield False
+                held.callback(fcntl.flock, fd, fcntl.LOCK_UN)
+                if not os.path.samefile(fd, path):
+                    raise FileNotFoundError(path)
+            else:
+                yield
+                return
 
 
-def process(job: Path, force: bool = False) -> str:
-    """Advance one finished job as far as it can go. Returns its status."""
-    with _batch_job_lock(job, wait=True) as ready:
-        return _process(job, force) if ready else "done-live"
+def process(job: Path, force: bool = False, *, draining: bool = False) -> str | None:
+    """Advance one finished job as far as it can go. A drain skips missing, busy and expired jobs."""
+    with ExitStack() as locks:
+        try:
+            locks.enter_context(job_lock(job, blocking=not draining, batch=True))
+        except (FileNotFoundError, BlockingIOError):
+            return None if draining else "done-live"
+        return None if draining and expire(job) else _process(job, force)
 
 
 def retry_due(state: dict) -> bool:
@@ -444,10 +437,5 @@ def expire(job: Path) -> bool:
 
 
 def drain() -> dict[str, str]:
-    results = {}
     with queue_lock():
-        for job in jobs():
-            with _batch_job_lock(job) as ready:
-                if ready:
-                    results[job.name] = _process(job, force=False)
-    return results
+        return {job.name: status for job in jobs() if (status := process(job, draining=True)) is not None}

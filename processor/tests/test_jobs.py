@@ -180,21 +180,16 @@ def test_a_recent_recovered_recording_is_kept(queue):
     assert job.exists()
 
 
-def test_a_folder_without_a_time_in_its_name_expires_by_its_age_on_disk(queue):
+@pytest.mark.parametrize("age", ["folder", "dated", "interrupted", "direct"])
+def test_expiry_by_age_on_disk_or_after_waiting(queue, monkeypatch, clock, age):
     job = make_job(queue, name="notes")
     (job / "meta.json").unlink()
     assert not jobs.expire(job)
     old = time.time() - 8 * 86400
     os.utime(job, (old, old))
-    assert jobs.expire(job)
-
-
-@pytest.mark.parametrize("age", ["folder", "dated", "interrupted"])
-def test_drain_rechecks_expiry_after_waiting_or_interruption(queue, monkeypatch, clock, age):
-    job = queue / "notes"
-    job.mkdir()
-    old = time.time() - 8 * 86400
-    os.utime(job, (old, old))
+    if age == "direct":
+        assert jobs.expire(job)
+        return
     if age == "dated":
         started = jobs._now() - timedelta(days=6, hours=23)
         jobs.write_json(job / "meta.json", {"started_at": started.isoformat()})
@@ -202,35 +197,33 @@ def test_drain_rechecks_expiry_after_waiting_or_interruption(queue, monkeypatch,
     flock = fcntl.flock
 
     def coordinate(fh, operation):
-        if age == "interrupted":
-            if fh.name.endswith("/.job.lock"):
-                raise InterruptedError
-        elif fh.name == str(queue / ".lock"):
+        if isinstance(fh, int) and age == "interrupted":
+            raise InterruptedError
+        if age != "interrupted" and getattr(fh, "name", None) == str(queue / ".lock"):
             competing.wait()
         return flock(fh, operation)
 
-    with monkeypatch.context() as m:
-        m.setattr(fcntl, "flock", coordinate)
-        if age == "interrupted":
-            ready = queue / "ready"
-            ready.mkdir()
-            jobs.write_json(ready / "state.json", {"next_attempt": (jobs._now() + timedelta(hours=1)).isoformat()})
-            with pytest.raises(InterruptedError):
-                jobs.drain()
-        else:
-            m.setattr(jobs, "_process", lambda *a, **k: pytest.fail("expired job reached _process"))
-            with ThreadPoolExecutor(max_workers=2) as workers:
-                assert list(workers.map(lambda _: jobs.drain(), range(2), timeout=5)) == [{}, {}]
+    monkeypatch.setattr(fcntl, "flock", coordinate)
     if age == "interrupted":
+        ready = queue / "ready"
+        ready.mkdir()
+        jobs.write_json(ready / "state.json", {"next_attempt": (jobs._now() + timedelta(hours=1)).isoformat()})
+        with pytest.raises(InterruptedError):
+            jobs.drain()
+        monkeypatch.setattr(fcntl, "flock", flock)
         assert jobs.drain() == {"ready": "waiting"}
+    else:
+        monkeypatch.setattr(jobs, "_process", lambda *a, **k: pytest.fail("expired job reached _process"))
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            assert list(workers.map(lambda _: jobs.drain(), range(2), timeout=5)) == [{}, {}]
     assert not job.exists()
 
 
 def test_process_handles_a_job_removed_before_opening_its_lock(queue, monkeypatch):
     job = queue / "ready"
     job.mkdir()
-    open_path = type(job).open
-    monkeypatch.setattr(type(job), "open", lambda path, mode: job.rmdir() or open_path(path, mode))
+    original = os.open
+    monkeypatch.setattr(os, "open", lambda *args: job.rmdir() or original(*args))
     assert jobs.process(job) == "done-live"
 
 

@@ -44,8 +44,6 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "login":
         granola.login()
         print("Signed in to Granola.")
-        print(json.dumps(jobs.drain(), indent=2))
-        return 0
     if args.cmd == "status":
         for job in jobs.jobs():
             state = jobs.read_json(job / "state.json")

@@ -122,7 +122,7 @@ static NSString *DefaultOutputUID(void) {
 - (instancetype)initWithURL:(NSURL *)url origin:(NSDate *)origin error:(NSError **)error;
 - (void)append:(AVAudioPCMBuffer *)buffer inputTime:(const AudioTimeStamp *)inputTime;
 - (void)updateInputRate:(Float64)rate final:(BOOL)final;
-- (void)close;
+- (void)closeAt:(NSDate *)end;
 @end
 
 @implementation WavWriter {
@@ -136,7 +136,7 @@ static NSString *DefaultOutputUID(void) {
     NSMutableArray<InputChunk *> *_pending;
     NSUInteger _pendingBytes, _groupStart;
     Float64 _inputRate, _fallbackRate, _cadenceRate;
-    BOOL _rateRefreshed, _closed;
+    BOOL _rateChanged, _closed;
 }
 
 - (instancetype)initWithURL:(NSURL *)url origin:(NSDate *)origin error:(NSError **)error {
@@ -207,17 +207,18 @@ static Float64 MeasuredInputRate(AVAudioPCMBuffer *buffer, AudioTimeStamp start,
 - (void)updateInputRate:(Float64)rate final:(BOOL)final {
     dispatch_async(_queue, ^{
         self->_fallbackRate = self->_inputRate ?: self->_fallbackRate;
+        self->_rateChanged = !final && rate && (self->_rateChanged || rate != self->_fallbackRate);
         if (rate) {
             BOOL matches = fabs(rate - self->_cadenceRate) < rate * 0.005;
             for (NSUInteger i = 0; i < self->_pending.count; i++) {
                 InputChunk *chunk = self->_pending[i];
-                if (!chunk.rate || (matches && i >= self->_groupStart)) chunk.rate = rate;
+                if (i < self->_groupStart) chunk.rate = chunk.rate ?: self->_fallbackRate ?: rate;
+                else if (!chunk.rate || matches) chunk.rate = rate;
             }
-            if (matches) self->_cadenceRate = 0;
+            if (matches || rate != self->_fallbackRate) self->_cadenceRate = 0;
         }
         if (final) { [self writePending]; self->_fallbackRate = 0; }
         self->_inputRate = final ? 0 : rate;
-        self->_rateRefreshed = !final && rate > 0;
     });
 }
 
@@ -239,11 +240,11 @@ static Float64 MeasuredInputRate(AVAudioPCMBuffer *buffer, AudioTimeStamp start,
             AVAudioFrameCount frames = previous.buffer.frameLength;
             if (measured) {
                 for (NSUInteger i = self->_groupStart; i < self->_pending.count; i++) self->_pending[i].rate = measured;
-                if (!self->_rateRefreshed) self->_inputRate = measured;
+                if (!self->_rateChanged) self->_inputRate = measured;
                 self->_cadenceRate = 0;
             }
-            if (previous.rate && !self->_cadenceRate && (!self->_groupStart || self->_rateRefreshed)) [self writePending];
-            if (reset && !self->_rateRefreshed &&
+            if (previous.rate && !self->_cadenceRate && (!self->_groupStart || self->_rateChanged)) [self writePending];
+            if (reset && !self->_rateChanged &&
                 (time.mSampleTime <= previous.time.mSampleTime || time.mHostTime <= previous.time.mHostTime)) {
                 self->_fallbackRate = self->_inputRate ?: self->_fallbackRate;
                 self->_inputRate = self->_cadenceRate = 0;
@@ -252,7 +253,7 @@ static Float64 MeasuredInputRate(AVAudioPCMBuffer *buffer, AudioTimeStamp start,
             if (frames && frames != copy.frameLength && previous.rate == self->_inputRate)
                 self->_cadenceRate = previous.rate * copy.frameLength / frames;
         }
-        self->_rateRefreshed = NO;
+        self->_rateChanged = NO;
         InputChunk *chunk = [InputChunk new];
         chunk.rate = self->_inputRate;
         chunk.buffer = copy;
@@ -271,9 +272,9 @@ static Float64 MeasuredInputRate(AVAudioPCMBuffer *buffer, AudioTimeStamp start,
     });
 }
 
-- (void)close {
+- (void)closeAt:(NSDate *)end {
     dispatch_sync(_queue, ^{
-        [self padUntilSeconds:[[NSDate date] timeIntervalSinceDate:self->_origin]];
+        [self padUntilSeconds:[end timeIntervalSinceDate:self->_origin]];
         self->_closed = YES;
         self->_file = nil;  // releasing the file finalizes the WAV header
     });
@@ -603,14 +604,15 @@ static NSError *CAError(NSString *what, OSStatus status) {
 }
 
 - (NSURL *)finalizeWithReason:(NSString *)reason {
+    NSDate *end = [NSDate date];
     [self pause];
-    [_mic close];
-    [_system close];
+    [_mic closeAt:end];
+    [_system closeAt:end];
     NSISO8601DateFormatter *iso = [NSISO8601DateFormatter new];
     NSDictionary *meta = @{
         @"id" : _sessionID,
         @"started_at" : [iso stringFromDate:_started],
-        @"ended_at" : [iso stringFromDate:[NSDate date]],
+        @"ended_at" : [iso stringFromDate:end],
         @"captured_seconds" : @((NSInteger)_captured),
         @"finalized_reason" : reason,
     };

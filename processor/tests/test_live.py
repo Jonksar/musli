@@ -54,7 +54,10 @@ def finalize(path):
     return path.rename(path.with_suffix(""))
 
 
-def checkpoint(path, **values):
+def checkpoint(path, *, whole=None, **values):
+    if whole is not None:
+        now = jobs._now().isoformat()
+        values["unconfirmed"] = {"sent_at": now, "meeting_started_at": now, "whole": whole}
     jobs.write_json(path / "state.json", {"status": "live", "committed": 0, "pending": [], "title": "Test"} | values)
 
 
@@ -105,8 +108,7 @@ def note(monkeypatch, clock):
 def test_sparse_audio_keeps_listening_then_skips_without_import(path, clock, note, speech_per_clip):
     clip = np.full(30 * RATE, -0.001, dtype=np.float32)
     clip[:speech_per_clip * RATE] = -0.1
-    if speech_per_clip:
-        clip[RATE] = -0.9
+    clip[RATE] = -0.9 if speech_per_clip else -0.001
     channel = np.tile(clip, 22)
     recording(path, channel, channel)
 
@@ -199,17 +201,13 @@ def test_overdue_window_finds_speech_the_whole_recording_misses(path, monkeypatc
         clock.sleep = grow
         assert live.run(path) == "imported"
     elif handoff == "read-error":
-        read = audio.read_range
-
         def fail_once(wav, start, end):
             if (start, end) == (150, 450):
-                monkeypatch.setattr(audio, "read_range", read)
-                with monkeypatch.context() as patch:
-                    patch.setattr(audio, "open", Mock(side_effect=OSError), raising=False)
-                    return read(wav, start, end)
-            return read(wav, start, end)
+                audio.read_range.side_effect = None
+                monkeypatch.setattr(audio, "open", Mock(wraps=open, side_effect=chain([OSError], repeat(DEFAULT))), raising=False)
+            return DEFAULT
 
-        monkeypatch.setattr(audio, "read_range", fail_once)
+        monkeypatch.setattr(audio, "read_range", Mock(wraps=audio.read_range, side_effect=fail_once))
         assert live.run(finalize(recording(path, mic))) == "imported"
         clock.sleep.assert_called_once()
     else:
@@ -228,28 +226,25 @@ def test_overdue_window_finds_speech_the_whole_recording_misses(path, monkeypatc
     assert note == expected
 
 
-@pytest.mark.parametrize("active", ["mic", "system"])
+@pytest.mark.parametrize("active", [MIC, SYSTEM])
 @pytest.mark.parametrize("process", [live.run, jobs.process])
-def test_silent_partial_channel_does_not_outvote_two_of_four_clips(path, note, active, process):
-    samples = np.concatenate([speech(120, english=True, duty=4), np.zeros(210 * RATE),
-                              speech(60, 10), speech(60, english=True)])
-    recording(path, samples, np.zeros(165 * RATE), swap=active == "system")
-    assert process(finalize(path)) == "imported"
-    assert note == lines(340, speaker=MIC if active == "mic" else SYSTEM)
-
-
-@pytest.mark.parametrize("longer", ["mic", "system"])
-@pytest.mark.parametrize("process", [live.run, jobs.process])
-def test_final_note_includes_speech_after_the_other_channel_ends(path, note, longer, process):
-    short = speech(16, 2, english=True)[:15 * RATE + 1]
-    long = np.pad(speech(150, 100), (210 * RATE, 0))
-    recording(path, long, short, swap=longer == "system")
+@pytest.mark.parametrize("silent", [True, False], ids=["silent-partial-vote", "speech-past-short-channel"])
+def test_partial_channel_keeps_the_longer_channel_vote_and_tail(path, note, active, process, silent):
+    if silent:
+        long = np.concatenate([speech(120, english=True, duty=4), np.zeros(210 * RATE),
+                               speech(60, 10), speech(60, english=True)])
+        short, expected = np.zeros(165 * RATE), lines(340, speaker=active)
+    else:
+        short = speech(16, 2, english=True)[:15 * RATE + 1]
+        long = np.pad(speech(150, 100), (210 * RATE, 0))
+        first = SYSTEM if active == MIC else MIC
+        expected = [f"{first} [00:00:02]: Hello", *lines(310, speaker=active)]
+        if process is jobs.process:
+            checkpoint(path)
+    recording(path, long, short, swap=active == SYSTEM)
     assert live.available(path) == len(short) / RATE
-    if process is jobs.process:
-        checkpoint(path)
     assert process(finalize(path)) == "imported"
-    first, last = (SYSTEM, MIC) if longer == "mic" else (MIC, SYSTEM)
-    assert note == [f"{first} [00:00:02]: Hello", *lines(310, speaker=last)]
+    assert note == expected
 
 
 @pytest.mark.parametrize("silent", [False, True])
@@ -302,27 +297,30 @@ def test_a_rename_just_before_closing_does_not_close_the_note_early(path, note):
     granola.import_part.assert_not_called()
 
 
-@pytest.mark.parametrize("step", ["probe", "transcribe", "error", "final-error"])
-def test_stalled_audio_releases_the_lock_after_slow_asr(path, monkeypatch, clock, step):
+@pytest.mark.parametrize("step", ["probe", "transcribe", "error", "final-error", "login"])
+def test_stalled_audio_releases_the_lock_after_slow_asr(path, monkeypatch, clock, note, step):
     recording(path, speech(600 if step == "probe" else 120))
     job = finalize(path) if step == "final-error" else path
     status = "listening" if step == "probe" else "live"
-    jobs.write_json(job / "state.json", {"status": status})
+    checkpoint(job, status=status)
 
     def slow_step(*args, **kwargs):
         clock.seconds += 1860
         if step == "probe":
             return asr.LanguageVerdict("other", [], "synthetic")
-        if step == "transcribe":
-            return [Segment(1, 2, "Tere", args[1])]
-        raise RuntimeError("transcription failed")
+        if step.endswith("error"):
+            raise RuntimeError("transcription failed")
+        return [Segment(t, t + 1, "Tere", args[1]) for t in ([1, 5] if step == "login" else [1])]
 
     monkeypatch.setattr(asr, "identify" if step == "probe" else "transcribe", slow_step)
+    granola.import_part.side_effect = granola.NeedsLogin("sign in")
     assert live.run(job) == status
     with jobs.job_lock(job, blocking=False):
         assert clock.seconds == 1860
-        if step == "transcribe":
-            assert saved(job)["pending"] == lines(1)
+        if step in ("transcribe", "login"):
+            clock.sleep.assert_not_called()
+            assert saved(job)["pending"] == (lines(1, 5) if step == "login" else lines(1))
+            assert clock.notifications == ([1860] if step == "login" else [])
 
 
 @pytest.mark.parametrize("status", ["listening", "live"])
@@ -399,8 +397,8 @@ def test_delivery_recovers_while_audio_keeps_growing(path, clock, note, failure)
         if attempt == failed:
             error = {"login": granola.NeedsLogin, "first": granola.NotSent}.get(failure, ConnectionError)
             raise error("upload failed")
-        if attempt == failed + 1 and (not path.exists() or live.available(path) - saved(path)["committed"] < 25):
-            pytest.fail("delivery waited for catch-up to finish")
+        if attempt == failed + 1:
+            assert path.exists() and live.available(path) - saved(path)["committed"] >= 25
         return DEFAULT
 
     def lookup(*args):
@@ -446,11 +444,6 @@ def test_slow_catch_up_confirms_at_ten_minutes_and_closes_only_the_last_part(pat
     assert attempts[-1]["meeting_ended_at"] and note == lines(*markers)
 
 
-def unconfirmed(whole=False):
-    now = jobs._now().isoformat()
-    return {"sent_at": now, "meeting_started_at": now, "whole": whole}
-
-
 def drain(job):
     return jobs.drain()[job.name]
 
@@ -461,7 +454,7 @@ def drain(job):
 def test_batch_catch_up_commits_remaining_audio_before_backoff(path, monkeypatch, clock, note, process, failure):
     markers = [10, 20, 310, 640]
     job = finalize(recording(path, speech(650, *markers)))
-    checkpoint(job, unconfirmed=unconfirmed() if failure == "lookup" else None, attempts=int(failure == "lost-response"))
+    checkpoint(job, attempts=int(failure == "lost-response"), whole=False if failure == "lookup" else None)
     clock.seconds, clock.step = 600, 300 if failure == "lost-response" else 60
     failed = []
     interrupted = failure.endswith("interrupt") or failure == "asr-error"
@@ -525,7 +518,7 @@ def test_final_audio_is_committed_before_confirming_a_whole_note(path, clock, no
         granola.find_imports.return_value = ["closed"]
     else:
         recording(path, speech(650, 640))
-    checkpoint(path, committed=120 if tail else 10, pending=first, unconfirmed=unconfirmed(whole=bool(tail)))
+    checkpoint(path, committed=120 if tail else 10, pending=first, whole=bool(tail))
     expected = first + (lines(740, speaker=tail) if tail else lines(640))
     clock.seconds = 600 if tail else 0
     job = finalize(path)

@@ -1,6 +1,8 @@
 """Exercise rate changes and teardown with synthetic Core Audio callbacks."""
 
+import json
 import subprocess
+from datetime import datetime
 from pathlib import Path
 
 import numpy as np
@@ -26,11 +28,11 @@ def rate_harness(tmp_path_factory):
                              "registration-return", "registration-untimed", "up-registration-untimed", "down-recover", "up-recover")),
     *((name, 2) for name in ("initial", "stop", "initial-untimed", "stop-untimed", "stop-fallback-untimed")),
     ("down-tail-old-timeout", 1.02), ("down-tail-old-untimed-bytes", 22.86), ("down-tail-settle", 1.02),
-    ("down-tail-reset", 1.04), ("up-tail-reset", 1.01),
+    ("down-tail-reset", 1.04), ("up-tail-reset", 1.01), ("down-tail-group", 1.075), ("up-tail-group", 1.06),
     *((f"{direction}-{event}", seconds) for direction in ("down", "up") for seconds, events in [
         (2, "boundary reset listener timer untimed-listener untimed-timer untimed-failed-listener untimed-stale-listener"),
         (1.02, "tail-before tail-after tail-queued tail-untimed tail-old tail-old-after"),
-        (1.04, "tail-failed-listener"), (0.11, "initial-tail-untimed"), (0.2, "initial-tail-reset"),
+        (1.04, "tail-failed-listener tail-gap tail-stale"), (0.11, "initial-tail-untimed"), (0.2, "initial-tail-reset"),
     ] for event in events.split()),
 ])
 def test_aggregate_rate_preserves_tone_and_timing(rate_harness, tmp_path, fault, duration):
@@ -47,16 +49,22 @@ def test_aggregate_rate_preserves_tone_and_timing(rate_harness, tmp_path, fault,
         assert onset == pytest.approx(0.1, abs=0.005)
         assert peak_frequency(pulse[2400:4000]) == pytest.approx(6500, abs=10)
     if "-tail-" in fault:
-        assert peak_frequency(samples[seconds * 16000:]) == pytest.approx(6500, abs=100)
+        tail = samples[seconds * 16000:]
+        if duration == 0.11:
+            assert len(tail[1600:]) / 16000 == pytest.approx(0.01, abs=0.002)
+        for marker in (tail, tail[:128], tail[-128:]):
+            assert peak_frequency(marker) == pytest.approx(6500, abs=100)
 
 
 def test_pause_and_finalize_preserve_both_channels(rate_harness, tmp_path):
     run = subprocess.run([rate_harness, "pause", tmp_path], check=True, timeout=5, capture_output=True)
     folder, = tmp_path.iterdir()
-    assert folder.suffix != ".recording" and (folder / "meta.json").exists()
+    elapsed, stop = map(float, run.stderr.splitlines()[-1].split())
+    meta = json.loads((folder / "meta.json").read_text())
+    assert folder.suffix != ".recording" and -0.05 < stop - datetime.fromisoformat(meta["ended_at"]).timestamp() < 1
     for channel in ("mic", "system"):
         samples = audio.load(folder / f"{channel}.wav")
-        assert len(samples) / 16000 == pytest.approx(float(run.stderr.splitlines()[-1]), abs=0.01)
+        assert len(samples) / 16000 == pytest.approx(elapsed, abs=0.01)
         assert np.max(np.abs(samples[400:-400])) < 0.01
         for marker in (samples[:320], samples[-320:]):
             assert peak_frequency(marker) == pytest.approx(6500, abs=100)
